@@ -16,3 +16,6 @@ app/src/main/jniLibs/*/libxray.so
 .deps/
 /.kotlin/
 
+
+# Restored by scripts/fetch-native-deps.sh (SHA-256 verified) or `gradle wrapper`
+/gradle/wrapper/gradle-wrapper.jar
