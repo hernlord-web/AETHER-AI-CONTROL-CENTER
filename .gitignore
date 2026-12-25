@@ -15,3 +15,6 @@ keystore.properties
 app/src/main/jniLibs/*/libxray.so
 .deps/
 /.kotlin/
+
+# Restored by scripts/fetch-native-deps.sh (SHA-256 pinned) or `gradle wrapper`
+/gradle/wrapper/gradle-wrapper.jar

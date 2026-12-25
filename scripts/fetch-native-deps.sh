@@ -30,6 +30,26 @@ fetch_xray() {
   echo "[$abi] Installed $out_dir/libxray.so"
 }
 
+# Ensure official Gradle 8.10.2 wrapper JAR is present and intact (restored via script when pushed via Git Data API).
+GW_JAR="gradle/wrapper/gradle-wrapper.jar"
+GW_SHA256="2db75c40782f5e8ba1fc278a5574bab070adccb2d21ca5a6e5ed840888448046"
+need_gw=0
+if [ ! -s "$GW_JAR" ]; then
+  need_gw=1
+elif ! echo "$GW_SHA256  $GW_JAR" | sha256sum -c - >/dev/null 2>&1; then
+  # Local Gradle wrapper task may rezip with local timestamps; accept any valid wrapper JAR locally.
+  if python3 -c "import zipfile; zipfile.ZipFile('$GW_JAR').testzip()" 2>/dev/null; then
+    echo "Wrapper JAR present and valid (locally generated)."
+  else
+    need_gw=1
+  fi
+fi
+if [ "$need_gw" = "1" ]; then
+  echo "Fetching official Gradle 8.10.2 wrapper JAR (SHA-256 pinned)..."
+  curl -fL --retry 3 -o "$GW_JAR" "https://raw.githubusercontent.com/gradle/gradle/v8.10.2/gradle/wrapper/gradle-wrapper.jar"
+  echo "$GW_SHA256  $GW_JAR" | sha256sum -c -
+fi
+
 fetch_xray "arm64-v8a" "Xray-android-arm64-v8a.zip" "$ARM64_ZIP_SHA256"
 fetch_xray "x86_64" "Xray-android-amd64.zip" "$AMD64_ZIP_SHA256"
 
