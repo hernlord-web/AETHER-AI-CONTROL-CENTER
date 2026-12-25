@@ -18,8 +18,14 @@ fun rememberGraph(): AppGraph {
 class SimpleFactory<T : ViewModel>(private val creator: () -> T) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <VM : ViewModel> create(modelClass: Class<VM>): VM {
-        require(modelClass.isAssignableFrom(creator.javaClass)) { "Unknown ViewModel class ${modelClass.name}" }
-        return creator() as VM
+        val instance = creator()
+        require(modelClass.isInstance(instance)) { "Unknown ViewModel class ${modelClass.name}" }
+        return instance as VM
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    override fun <VM : ViewModel> create(modelClass: Class<VM>, extras: androidx.lifecycle.viewmodel.CreationExtras): VM {
+        return create(modelClass)
     }
 }
 
