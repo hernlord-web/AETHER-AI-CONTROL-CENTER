@@ -206,3 +206,8 @@ In-app diagnostics: **Settings → Developer Mode** provides button contract man
 ## License
 
 Project code is licensed under the **Apache License, Version 2.0** (see `LICENSE`). Third-party components are credited in `THIRD_PARTY_NOTICES.md`.
+
+## GitHub Repository & Releases
+
+- **Repository:** https://github.com/hernlord-web/AETHER-AI-CONTROL-CENTER
+- **Latest Release (ready-to-install APKs attached):** https://github.com/hernlord-web/AETHER-AI-CONTROL-CENTER/releases/tag/v1.0.0
