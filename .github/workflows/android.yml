@@ -102,13 +102,13 @@ jobs:
           path: app/build/reports/tests/
 
       - name: Create source archives for releases
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v')
         run: |
           git archive --format=zip --prefix=AETHER-AI-CONTROL-CENTER/ -o staging/AETHER-AI-CONTROL-CENTER-Source.zip HEAD
           git archive --format=tar.gz --prefix=AETHER-AI-CONTROL-CENTER/ -o staging/AETHER-AI-CONTROL-CENTER-Source.tar.gz HEAD
 
-      - name: Publish GitHub Release with APKs (main branch or v* tag)
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+      - name: Publish GitHub Release with APKs (v* tags)
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'v1.0.0' }}
@@ -116,8 +116,9 @@ jobs:
           name: AETHER AI Control Center v1.0.0
           body_path: RELEASE_NOTES.md
           files: |
-            staging/*.apk
+            staging/Aether-Debug.apk
+            staging/Aether-Release.apk
             staging/*.zip
             staging/*.tar.gz
           fail_on_unmatched_files: true
-          overwrite: true
+          overwrite: false
