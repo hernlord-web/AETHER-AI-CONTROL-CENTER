@@ -1,0 +1,17 @@
+*.iml
+.gradle/
+/local.properties
+/.idea/
+.DS_Store
+/build/
+/captures
+.externalNativeBuild/
+.cxx/
+app/build/
+tun2socks/build/
+keystore.properties
+*.keystore
+*.jks
+app/src/main/jniLibs/*/libxray.so
+.deps/
+/.kotlin/

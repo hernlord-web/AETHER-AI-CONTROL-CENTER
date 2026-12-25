@@ -1,0 +1,6 @@
+-keep class com.aether.controlcenter.ai.LlamaNativeBridge { *; }
+-keep class com.aether.controlcenter.network.HevJniBridge { *; }
+-keepclasseswithmembers class * { @kotlinx.serialization.Serializable <methods>; }
+-keepattributes *Annotation*, Signature
+-dontwarn org.apache.pdfbox.**
+-dontwarn com.tom_roush.**

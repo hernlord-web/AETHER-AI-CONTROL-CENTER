@@ -1,0 +1,357 @@
+package com.aether.controlcenter.queue
+
+import com.aether.controlcenter.ai.AIModelEngine
+import com.aether.controlcenter.ai.InferenceConfig
+import com.aether.controlcenter.bot.BotManager
+import com.aether.controlcenter.data.db.AetherDatabase
+import com.aether.controlcenter.data.db.QueueTaskEntity
+import com.aether.controlcenter.data.db.StatusCount
+import com.aether.controlcenter.knowledge.KnowledgeEngine
+import com.aether.controlcenter.knowledge.LinkIntelligence
+import com.aether.controlcenter.notify.NotifyCategories
+import com.aether.controlcenter.notify.NotificationCenter
+import com.aether.controlcenter.security.Permission
+import com.aether.controlcenter.security.ZeroTrust
+import com.aether.controlcenter.util.appJson
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import kotlinx.serialization.json.*
+import java.util.UUID
+
+data class QueueRuntimeState(
+    val running: Boolean = false,
+    val paused: Boolean = false,
+    val processingTaskId: String? = null,
+    val currentType: String? = null,
+    val processedSessionCount: Int = 0
+)
+
+class QueueEngine(
+    private val db: AetherDatabase,
+    private val aiEngine: AIModelEngine,
+    private val knowledgeEngine: KnowledgeEngine,
+    private val linkIntelligence: LinkIntelligence,
+    private val notifications: NotificationCenter,
+    private val zeroTrust: ZeroTrust,
+    private val botManagerProvider: () -> BotManager
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var loopJob: Job? = null
+    private val _runtime = MutableStateFlow(QueueRuntimeState())
+    val runtime: StateFlow<QueueRuntimeState> = _runtime.asStateFlow()
+
+    val tokenStream = kotlinx.coroutines.flow.MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 256)
+
+    val tasks: Flow<List<QueueTaskEntity>> = db.queueDao().observeAll()
+    val counts: Flow<List<StatusCount>> = db.queueDao().observeCounts()
+
+    suspend fun recoverOnStart() {
+        // Order matters: requeue recoverable interrupted tasks first (retryCount < maxRetries),
+        // then mark the remaining PROCESSING rows as FAILED.
+        db.queueDao().recoverInterrupted()
+        db.queueDao().failUnrecoverableInterrupted()
+    }
+
+    fun startLoop() {
+        if (loopJob?.isActive == true) return
+        loopJob = scope.launch {
+            _runtime.update { it.copy(running = true) }
+            runCatching { recoverOnStart() }
+            while (isActive) {
+                try {
+                    if (_runtime.value.paused) {
+                        delay(1000)
+                        continue
+                    }
+                    val next = db.queueDao().nextPending(System.currentTimeMillis())
+                    if (next == null) {
+                        delay(1200)
+                        continue
+                    }
+                    val claimed = db.queueDao().claim(next.id) == 1
+                    if (claimed) {
+                        _runtime.update { it.copy(processingTaskId = next.id, currentType = next.type) }
+                        val fresh = db.queueDao().getById(next.id) ?: next.copy(status = "PROCESSING")
+                        processTaskSafely(fresh)
+                        _runtime.update { it.copy(processingTaskId = null, currentType = null, processedSessionCount = it.processedSessionCount + 1) }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    _runtime.update { it.copy(processingTaskId = null, currentType = null) }
+                    delay(2000)
+                }
+            }
+        }
+    }
+
+    fun stopLoop() {
+        loopJob?.cancel()
+        loopJob = null
+        _runtime.update { it.copy(running = false, processingTaskId = null) }
+    }
+
+    suspend fun runUntilIdle(maxTasks: Int = 20): Int {
+        recoverOnStart()
+        var processed = 0
+        while (processed < maxTasks && !_runtime.value.paused) {
+            val next = db.queueDao().nextPending(System.currentTimeMillis()) ?: break
+            if (db.queueDao().claim(next.id) == 1) {
+                _runtime.update { it.copy(processingTaskId = next.id, currentType = next.type) }
+                val fresh = db.queueDao().getById(next.id) ?: next
+                processTaskSafely(fresh)
+                _runtime.update { it.copy(processingTaskId = null, currentType = null, processedSessionCount = it.processedSessionCount + 1) }
+                processed++
+            } else break
+        }
+        return processed
+    }
+
+    suspend fun enqueueIncoming(task: QueueTaskEntity) {
+        val inserted = db.queueDao().insertIgnore(task)
+        if (inserted != -1L) startLoop()
+    }
+
+    suspend fun enqueueAiPrompt(
+        prompt: String,
+        systemPrompt: String = "",
+        personaId: String? = null,
+        priority: Int = 2,
+        source: String = "AI_STUDIO"
+    ): Result<String> = runCatching {
+        require(prompt.isNotBlank()) { "Prompt cannot be empty" }
+        zeroTrust.authorize(Permission.RUN_AI, "enqueue AI prompt")
+        val task = QueueTaskEntity(
+            id = UUID.randomUUID().toString(),
+            idempotencyKey = "studio:${UUID.randomUUID()}",
+            type = "AI_PROMPT",
+            platform = source,
+            personaId = personaId,
+            prompt = prompt.trim(),
+            systemPrompt = systemPrompt,
+            priority = priority,
+            requireApproval = false
+        )
+        db.queueDao().insertIgnore(task)
+        startLoop()
+        task.id
+    }
+
+    suspend fun enqueueLinkSummary(url: String, scope: String = "LONG_TERM"): Result<String> = runCatching {
+        require(url.startsWith("http://") || url.startsWith("https://")) { "URL must start with http:// or https://" }
+        val task = QueueTaskEntity(
+            id = UUID.randomUUID().toString(),
+            idempotencyKey = "link-summary:${url.hashCode()}:${System.currentTimeMillis() / 60000}",
+            type = "LINK_SUMMARY",
+            platform = "LINK",
+            prompt = url,
+            priority = 8,
+            extraJson = buildJsonObject { put("scope", scope) }.toString()
+        )
+        db.queueDao().insertIgnore(task)
+        task.id
+    }
+
+    suspend fun pauseQueue() {
+        zeroTrust.authorize(Permission.RUN_AI, "pause queue")
+        db.queueDao().pausePending()
+        _runtime.update { it.copy(paused = true) }
+        zeroTrust.audit("QUEUE_PAUSE", "queue", true, "Pending tasks paused")
+    }
+
+    suspend fun resumeQueue() {
+        zeroTrust.authorize(Permission.RUN_AI, "resume queue")
+        db.queueDao().resumePaused()
+        _runtime.update { it.copy(paused = false) }
+        startLoop()
+        zeroTrust.audit("QUEUE_RESUME", "queue", true, "Queue resumed")
+    }
+
+    suspend fun retryTask(id: String): Result<Unit> = runCatching {
+        val t = db.queueDao().getById(id) ?: throw IllegalArgumentException("Task not found")
+        db.queueDao().update(t.copy(status = "PENDING", nextAttemptAt = 0, error = null, finishedAt = null, result = null))
+        _runtime.update { it.copy(paused = false) }
+        startLoop()
+    }
+
+    suspend fun cancelTask(id: String) {
+        val t = db.queueDao().getById(id) ?: return
+        if (t.status == "PROCESSING" && _runtime.value.processingTaskId == id) {
+            aiEngine.cancelGeneration()
+        }
+        db.queueDao().update(t.copy(status = "CANCELLED", finishedAt = System.currentTimeMillis(), error = "Cancelled by user"))
+    }
+
+    suspend fun approveTask(id: String, editedText: String? = null): Result<Unit> = runCatching {
+        zeroTrust.authorize(Permission.APPROVE_PUBLISH, "approve queued reply")
+        val t = db.queueDao().getById(id) ?: throw IllegalArgumentException("Task not found")
+        require(t.status == "WAITING_APPROVAL") { "Only tasks waiting for approval can be approved (current: ${t.status})" }
+        val finalText = (editedText ?: t.result).orEmpty().trim()
+        require(finalText.isNotBlank()) { "Approved reply cannot be empty" }
+        val extra = runCatching { appJson.parseToJsonElement(t.extraJson).jsonObject.toMutableMap() }.getOrDefault(mutableMapOf())
+            .apply { put("approved", JsonPrimitive(true)) }
+        db.queueDao().update(
+            t.copy(
+                status = "APPROVED",
+                result = finalText,
+                extraJson = JsonObject(extra).toString(),
+                nextAttemptAt = 0L
+            )
+        )
+        _runtime.update { it.copy(paused = false) }
+        startLoop()
+        zeroTrust.audit("TASK_APPROVED", "queue", true, id)
+    }
+
+    suspend fun rejectTask(id: String): Result<Unit> = runCatching {
+        val t = db.queueDao().getById(id) ?: throw IllegalArgumentException("Task not found")
+        db.queueDao().update(t.copy(status = "CANCELLED", finishedAt = System.currentTimeMillis(), error = "Rejected by reviewer"))
+        zeroTrust.audit("TASK_REJECTED", "queue", true, id)
+    }
+
+    private suspend fun processTaskSafely(task: QueueTaskEntity) {
+        try {
+            withTimeoutOrNull(task.timeoutMs) {
+                executeTask(task)
+            } ?: throw IllegalStateException("Task timed out after ${task.timeoutMs / 1000}s")
+        } catch (e: CancellationException) {
+            val current = db.queueDao().getById(task.id)
+            if (current?.status == "CANCELLED") {
+                aiEngine.cancelGeneration()
+                return
+            }
+            throw e
+        } catch (e: Exception) {
+            aiEngine.cancelGeneration()
+            val current = db.queueDao().getById(task.id)
+            if (current?.status == "CANCELLED") return
+            val msg = e.message ?: e.javaClass.simpleName
+            if (task.retryCount < task.maxRetries && e !is SecurityException && !msg.contains("No GGUF model")) {
+                db.queueDao().update(
+                    task.copy(
+                        status = "PENDING",
+                        retryCount = task.retryCount, // already incremented in claim
+                        error = "Attempt ${task.retryCount} failed: $msg",
+                        nextAttemptAt = System.currentTimeMillis() + (task.retryCount * 10_000L).coerceAtLeast(5_000L)
+                    )
+                )
+            } else {
+                db.queueDao().update(
+                    task.copy(status = "FAILED", error = msg.take(600), finishedAt = System.currentTimeMillis())
+                )
+                notifications.notify(NotifyCategories.ERRORS, "Queue task failed (${task.type})", msg.take(200), 1, "qfail:${task.id}")
+                zeroTrust.audit("TASK_FAILED", "queue", false, msg)
+            }
+        }
+    }
+
+    private suspend fun executeTask(task: QueueTaskEntity) {
+        when (task.type) {
+            "TELEGRAM_REPLY", "DISCORD_REPLY", "YOUTUBE_REPLY" -> {
+                val extraObj = runCatching { appJson.parseToJsonElement(task.extraJson).jsonObject }.getOrNull()
+                val alreadyApproved = extraObj?.get("approved")?.jsonPrimitive?.booleanOrNull == true
+                if (alreadyApproved && !task.result.isNullOrBlank()) {
+                    botManagerProvider().publishTaskReply(task.copy(status = "PROCESSING"))
+                    db.queueDao().update(task.copy(status = "COMPLETED", finishedAt = System.currentTimeMillis(), error = null))
+                    return
+                }
+                val draft = generateDraft(task)
+                val draftSaved = task.copy(result = draft)
+                if (task.requireApproval) {
+                    db.queueDao().update(draftSaved.copy(status = "WAITING_APPROVAL", finishedAt = null, error = null))
+                    notifications.notify(
+                        NotifyCategories.QUEUE,
+                        "Reply awaiting approval (${task.platform ?: task.type})",
+                        draft.take(150),
+                        1,
+                        "approval:${task.id}",
+                        24 * 3600_000
+                    )
+                } else {
+                    botManagerProvider().publishTaskReply(draftSaved)
+                    db.queueDao().update(draftSaved.copy(status = "COMPLETED", finishedAt = System.currentTimeMillis(), error = null))
+                }
+            }
+            "AI_PROMPT" -> {
+                val out = generateDraft(task)
+                db.queueDao().update(task.copy(status = "COMPLETED", result = out, finishedAt = System.currentTimeMillis(), error = null))
+                notifications.notify(NotifyCategories.AI, "AI task complete", out.take(120), 0, "done:${task.id}")
+            }
+            "LINK_SUMMARY" -> {
+                val scopeName = runCatching {
+                    appJson.parseToJsonElement(task.extraJson).jsonObject["scope"]?.jsonPrimitive?.content
+                }.getOrNull() ?: "LONG_TERM"
+                val scope = com.aether.controlcenter.knowledge.MemoryScope.entries.firstOrNull { it.name == scopeName }
+                    ?: com.aether.controlcenter.knowledge.MemoryScope.LONG_TERM
+                val (page, summary) = linkIntelligence.summarizeAndSave(task.prompt, scope).getOrThrow()
+                db.queueDao().update(task.copy(status = "COMPLETED", result = "Saved: ${page.title}\n\n$summary", finishedAt = System.currentTimeMillis()))
+            }
+            else -> throw IllegalArgumentException("Unsupported task type: ${task.type}")
+        }
+    }
+
+    private suspend fun generateDraft(task: QueueTaskEntity): String {
+        val persona = task.personaId?.let { db.personaDao().getById(it) } ?: db.personaDao().active()
+        val isOutboundBot = task.type in listOf("TELEGRAM_REPLY", "DISCORD_REPLY", "YOUTUBE_REPLY")
+        val retrieved = if (persona?.allowKnowledge != false) {
+            knowledgeEngine.retrieve(
+                query = task.prompt,
+                limit = 4,
+                persona = persona,
+                botId = if (isOutboundBot) task.botId else null,
+                conversationId = task.conversationId,
+                taskId = task.id,
+                forAdmin = false // Public/standard AI tasks NEVER receive admin knowledge
+            )
+        } else emptyList()
+        val rag = knowledgeEngine.formatRagContext(retrieved)
+        val systemBase = buildString {
+            append(task.systemPrompt.ifBlank { "" })
+            if (persona != null) {
+                if (isNotEmpty()) append("\n\n")
+                append("Persona: ").append(persona.name).append(". ")
+                append(persona.systemPrompt)
+                if (persona.tone.isNotBlank()) append("\nTone: ").append(persona.tone)
+                if (persona.language.isNotBlank()) append("\nLanguage: ").append(persona.language)
+                if (persona.responseStyle.isNotBlank()) append("\nStyle: ").append(persona.responseStyle)
+                if (persona.behaviorRules.isNotBlank()) append("\nRules: ").append(persona.behaviorRules)
+            }
+            if (isOutboundBot) {
+                append("\nYou are replying to an incoming message. Write ONLY the reply message text itself, without meta commentary or quotation wrappers.")
+            }
+            if (rag.isNotBlank()) append("\n\n").append(rag)
+        }
+
+        val history = if (task.conversationId != null) {
+            db.botDao().messagesFor(task.conversationId, 8)
+                .filter { it.role == "USER" || it.role == "ASSISTANT" }
+                .takeLast(6)
+                .joinToString("\n") { (if (it.role == "USER") "User: " else "Assistant: ") + it.text.take(700) }
+        } else ""
+        val fullPrompt = if (history.isNotBlank() && isOutboundBot) {
+            // For bot replies include prior context followed by the latest prompt
+            "Conversation context:\n$history\n\nLatest message:\n${task.prompt}"
+        } else if (history.isNotBlank()) {
+            "Recent conversation:\n$history\n\nUser request:\n${task.prompt}"
+        } else task.prompt
+
+        val sb = StringBuilder()
+        aiEngine.generate(
+            fullPrompt,
+            systemBase,
+            InferenceConfig(
+                contextSize = 4096,
+                threads = 4,
+                maxTokens = if (isOutboundBot) 350 else 700,
+                temperature = 0.7f
+            )
+        ).collect { token ->
+            sb.append(token)
+            tokenStream.tryEmit(task.id to token)
+            if (sb.length > 32_000) throw IllegalStateException("Response exceeded 32k character limit")
+        }
+        return sb.toString().trim().ifBlank { throw IllegalStateException("Model produced an empty response") }
+    }
+
+    fun formatCounts(list: List<StatusCount>): Map<String, Int> = list.associate { it.status to it.count }
+}
