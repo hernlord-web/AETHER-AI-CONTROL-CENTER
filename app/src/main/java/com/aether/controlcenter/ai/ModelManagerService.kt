@@ -87,7 +87,8 @@ class ModelManagerService(
     suspend fun importFromFilePath(path: String): Result<ModelEntity> = withContext(Dispatchers.IO) {
         runCatching {
             val f = File(path)
-            require(f.exists() && f.isFile) { "File does not exist at path" }
+            require(f.exists() && f.isFile) { "File does not exist at path: $path" }
+            require(f.canRead()) { "Android scoped storage blocks reading $path directly. Use Import GGUF (SAF file picker) or grant All Files Access in Model Library first." }
             require(f.name.endsWith(".gguf", ignoreCase = true)) { "File must end with .gguf" }
             val info = GgufParser.validateAndRead(f.absolutePath).getOrThrow()
             db.modelDao().getByPath(f.absolutePath)?.let { return@runCatching it }
@@ -108,10 +109,40 @@ class ModelManagerService(
         }
     }
 
-    suspend fun updateRuntimeConfig(model: ModelEntity, contextSize: Int, threads: Int) {
+    suspend fun updateRuntimeConfig(
+        model: ModelEntity,
+        contextSize: Int = model.contextSize,
+        threads: Int = model.threads,
+        maxTokens: Int = model.maxTokens,
+        temperature: Float = model.temperature,
+        topP: Float = model.topP,
+        topK: Int = model.topK,
+        repeatPenalty: Float = model.repeatPenalty
+    ) {
         require(contextSize in 512..32768) { "Context size must be 512–32768" }
         require(threads in 1..16) { "Threads must be 1–16" }
-        db.modelDao().upsert(model.copy(contextSize = contextSize, threads = threads))
+        require(maxTokens in 16..8192) { "Max tokens must be 16–8192" }
+        db.modelDao().upsert(model.copy(contextSize = contextSize, threads = threads, maxTokens = maxTokens, temperature = temperature.coerceIn(0f, 2f), topP = topP.coerceIn(0.05f, 1f), topK = topK.coerceIn(0, 500), repeatPenalty = repeatPenalty.coerceIn(1f, 2f)))
+    }
+
+    /** Ensures a GGUF model is loaded, loading the most recently loaded / first valid model automatically. */
+    suspend fun hasImportedModels(): Boolean = db.modelDao().listAll().any { File(it.path).exists() }
+
+    suspend fun startLlamaEngine(): Result<String> = withContext(Dispatchers.IO) {
+        engine.initEngine().onFailure { e -> zeroTrust.audit("LLAMA_START", "engine", false, e.message ?: "failed") }
+            .onSuccess { info -> zeroTrust.audit("LLAMA_START", "engine", true, info.take(120)) }
+    }
+
+    suspend fun ensureLoaded(): ModelEntity {
+        val st = engine.state.value
+        if (st.isModelLoaded) {
+            st.modelId?.let { id -> db.modelDao().getById(id)?.let { return it } }
+        }
+        val models = db.modelDao().observeAll().first().filter { File(it.path).exists() }
+        val candidate = models.firstOrNull { it.status == "LOADED" } ?: models.firstOrNull()
+            ?: throw IllegalStateException("No GGUF model in library. Import a .gguf model in Model Library or add a Free/Custom API provider in AI Studio.")
+        load(candidate.id).getOrThrow()
+        return db.modelDao().getById(candidate.id) ?: candidate
     }
 
     suspend fun load(modelId: String): Result<Unit> {

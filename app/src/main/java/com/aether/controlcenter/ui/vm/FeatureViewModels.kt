@@ -139,6 +139,148 @@ class MonitorViewModel(graph: AppGraph) : BaseVm(graph) {
     }
 
     fun compareSnapshots(a: SnapshotEntity, b: SnapshotEntity): DiffResult = DiffEngine.compare(a.valueText, b.valueText)
+
+    private val monitorPrefsStore by lazy { com.aether.controlcenter.monitor.MonitorSettingsStore(graph.publicContext) }
+    val monitorPrefs: StateFlow<com.aether.controlcenter.monitor.MonitorPrefs> = monitorPrefsStore.settings
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), com.aether.controlcenter.monitor.MonitorPrefs())
+
+    fun updateMonitorPrefs(transform: (com.aether.controlcenter.monitor.MonitorPrefs) -> com.aether.controlcenter.monitor.MonitorPrefs) {
+        viewModelScope.launch {
+            runCatching { monitorPrefsStore.update(transform) }.onFailure { reportError("Monitor settings save failed", it) }
+        }
+    }
+
+    fun addSiteWithPrefs(name: String, url: String, intervalMinutes: Int, notify: Boolean, onDone: () -> Unit = {}) {
+        val st = monitorPrefs.value
+        val effectiveInterval = if (intervalMinutes <= 0) st.wifiIntervalMinutes else intervalMinutes
+        addSite(name, url, effectiveInterval, notify, onDone)
+    }
+
+    fun checkSiteHeadless(site: MonitorSiteEntity, desktop: Boolean = false) {
+        if (_busy.value != null) return
+        viewModelScope.launch {
+            _busy.value = "headless"
+            _lastSummary.value = "Rendering ${site.name} in JavaScript WebView…"
+            show("Rendering page in headless WebView (JS enabled)…")
+            val html = runCatching { com.aether.controlcenter.monitor.HeadlessWebViewChecker.renderHtml(graph.publicContext, site.url, desktop = desktop) }.getOrNull()
+            if (html.isNullOrBlank()) {
+                _busy.value = null
+                reportError("Rendered DOM check failed", IllegalStateException("Headless WebView returned no page HTML within timeout"))
+                return@launch
+            }
+            graph.webMonitor.checkSite(site.id, force = true, htmlOverride = html)
+                .onSuccess { s ->
+                    val msg = "Rendered DOM check: ${s.checked} checked, ${s.changed} changed, ${s.notFound} not found" + s.messages.take(2).joinToString("; ", " • ")
+                    _lastSummary.value = msg
+                    show(msg)
+                }.onFailure { reportError("Rendered DOM check failed", it) }
+            _busy.value = null
+        }
+    }
+
+    private val _aiBusy = MutableStateFlow(false)
+    val aiBusy: StateFlow<Boolean> = _aiBusy
+    private val _aiBrowserReply = MutableStateFlow<String?>(null)
+    val aiBrowserReply: StateFlow<String?> = _aiBrowserReply
+
+    fun runAiBrowser(instruction: String, pageUrl: String, pageTitle: String, pageText: String, linksSummary: String, onAction: (String) -> Unit = {}) {
+        if (instruction.isBlank() || _aiBusy.value) return
+        viewModelScope.launch {
+            _aiBusy.value = true
+            _aiBrowserReply.value = null
+            val sys = """You are an AI web browser assistant controlling an Android WebView.
+Current page URL: $pageUrl
+Page title: $pageTitle
+If the user wants to navigate, click, search or scroll, output as the FIRST line one exact action command:
+ACTION: OPEN <full url>
+ACTION: CLICK_TEXT <exact visible button/link text>
+ACTION: SEARCH <search query>
+ACTION: SCROLL <pixels>
+ACTION: BACK
+Then on following lines give a brief explanation or answer. If no page action is needed (summarizing, answering questions from page), reply normally with no ACTION line. Always use the user's language for explanations."""
+            val prompt = buildString {
+                append("User request: ").append(instruction).append("\n\n")
+                append("Visible page text excerpt:\n").append(pageText.take(6000)).append("\n\n")
+                append("Links & buttons on page:\n").append(linksSummary.take(3500))
+            }
+            runCatching {
+                graph.llmCompletion.complete(prompt, systemPrompt = sys, maxTokensOverride = 700)
+            }.onSuccess { reply ->
+                _aiBrowserReply.value = reply
+                reply.lineSequence().firstOrNull()?.trim()?.takeIf { it.startsWith("ACTION:") }?.let { cmdLine -> onAction(cmdLine.removePrefix("ACTION:").trim()) }
+            }.onFailure { err ->
+                _aiBrowserReply.value = "AI browser error: ${err.message}"
+            }
+            _aiBusy.value = false
+        }
+    }
+
+    fun clearAiBrowserReply() { _aiBrowserReply.value = null }
+
+    fun checkAllDueNow() {
+        if (_busy.value != null) return
+        viewModelScope.launch {
+            _busy.value = "all-check"
+            val list = graph.webMonitor.checkDueSites()
+            val msg = "Checked ${list.size} due site(s): ${list.sumOf { it.checked }} target(s), ${list.sumOf { it.changed }} changed"
+            _lastSummary.value = msg
+            show(msg)
+            _busy.value = null
+        }
+    }
+
+    fun saveBrowserHtmlAsSite(url: String, html: String) {
+        viewModelScope.launch {
+            val existing = sites.value.firstOrNull { it.url == url } ?: sites.value.firstOrNull { url.startsWith(it.url.trimEnd('/')) }
+            if (existing != null) {
+                checkViaBrowserDom(existing.id, html)
+            } else {
+                val host = runCatching { java.net.URI(url).host ?: url }.getOrDefault(url)
+                graph.webMonitor.addSite(host, url, monitorPrefs.value.wifiIntervalMinutes, monitorPrefs.value.notifyOnChanges)
+                    .onSuccess { site ->
+                        _selectedSiteId.value = site.id
+                        show("Saved '$host' to Monitors. Now tap Open & Pick Area or Add CSS Target to track elements, then DOM Check.")
+                    }
+            }
+        }
+    }
+
+    fun savePickedTargetsAutoSite(url: String, pageTitle: String, items: List<Pair<TargetDescriptor, Boolean>>, liveDomHtml: String? = null, onSaved: () -> Unit = {}) {
+        if (items.isEmpty()) { show("Tap an element on the page first to select it"); return }
+        viewModelScope.launch {
+            _busy.value = "save-picked"
+            val cleanUrl = url
+            var siteId = _selectedSiteId.value
+            val existingSite = sites.value.firstOrNull { it.url == cleanUrl } ?: sites.value.firstOrNull { cleanUrl.startsWith(it.url.trimEnd('/')) }
+            if (existingSite != null) {
+                siteId = existingSite.id
+                _selectedSiteId.value = siteId
+            } else if (siteId == null || graph.db.monitorDao().getSite(siteId)?.url != cleanUrl) {
+                val host = runCatching { java.net.URI(cleanUrl).host ?: cleanUrl }.getOrDefault(cleanUrl)
+                graph.webMonitor.addSite(pageTitle.trim().ifBlank { host }.take(60), cleanUrl, monitorPrefs.value.wifiIntervalMinutes, monitorPrefs.value.notifyOnChanges)
+                    .onSuccess { siteId = it.id; _selectedSiteId.value = it.id }
+                    .onFailure { reportError("Could not create monitor site", it); _busy.value = null; return@launch }
+            }
+            val sid = siteId
+            if (sid != null) {
+                graph.webMonitor.addTargetsFromDescriptors(sid, items, "Picked", "TEXT", monitorPrefs.value.wifiIntervalMinutes, null)
+                    .onSuccess { saved ->
+                        val isFile = cleanUrl.startsWith("file:") || cleanUrl.startsWith("data:")
+                        if (!isFile) graph.webMonitor.setJsRender(sid, true)
+                        val check = graph.webMonitor.checkSite(sid, force = true, htmlOverride = liveDomHtml)
+                        val s = check.getOrNull()
+                        val msg = if (s != null) {
+                            "Monitoring ${saved.size} area(s) • baseline checked=${s.checked}, changed=${s.changed}, notFound=${s.notFound}" +
+                                (if (s.notFound > 0 && isFile) " • Note: file:// URLs cannot be re-fetched in background" else "")
+                        } else "Saved ${saved.size} target(s); baseline check: ${check.exceptionOrNull()?.message?.take(90)}"
+                        _lastSummary.value = msg
+                        show(msg)
+                        onSaved()
+                    }.onFailure { reportError("Save targets failed", it) }
+            }
+            _busy.value = null
+        }
+    }
 }
 
 class NetworkViewModel(graph: AppGraph, private val app: Application) : BaseVm(graph) {
@@ -431,9 +573,27 @@ class KnowledgeViewModel(graph: AppGraph) : BaseVm(graph) {
 
 class SettingsAdminViewModel(graph: AppGraph, private val app: Application) : BaseVm(graph) {
     private val keyTheme = stringPreferencesKey("theme_mode")
+    private val keyAccent = stringPreferencesKey("theme_accent")
+    private val keyFontScale = androidx.datastore.preferences.core.floatPreferencesKey("theme_font_scale")
+    private val keyLiquidGlass = androidx.datastore.preferences.core.booleanPreferencesKey("theme_liquid_glass")
+    private val keyGlassStyle = stringPreferencesKey("theme_glass_style")
+    val liquidGlassEnabled: StateFlow<Boolean> = app.settingsDataStore.data.map { it[keyLiquidGlass] ?: true }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
+    val glassStyle: StateFlow<String> = app.settingsDataStore.data.map { it[keyGlassStyle] ?: "CYBER" }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "CYBER")
+    fun setLiquidGlass(enabled: Boolean) {
+        viewModelScope.launch { app.settingsDataStore.edit { it[keyLiquidGlass] = enabled } }
+    }
+    fun setGlassStyle(style: String) {
+        viewModelScope.launch { app.settingsDataStore.edit { it[keyGlassStyle] = style } }
+    }
 
     val themeMode: StateFlow<String> = app.settingsDataStore.data.map { it[keyTheme] ?: "DARK" }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "DARK")
+    val themeAccent: StateFlow<String> = app.settingsDataStore.data.map { it[keyAccent] ?: "19C6B3" }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "19C6B3")
+    val themeFontScale: StateFlow<Float> = app.settingsDataStore.data.map { it[keyFontScale] ?: 1f }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 1f)
     val notifSettings: StateFlow<NotificationSettings> = graph.notificationCenter.settings
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), NotificationSettings())
     val role: StateFlow<Role> = graph.zeroTrust.role
@@ -467,6 +627,19 @@ class SettingsAdminViewModel(graph: AppGraph, private val app: Application) : Ba
 
     fun setTheme(mode: String) {
         viewModelScope.launch { app.settingsDataStore.edit { it[keyTheme] = mode } }
+    }
+
+    fun setThemeAccent(hex: String) {
+        val clean = hex.trim().removePrefix("#").uppercase()
+        if (com.aether.controlcenter.ui.theme.parseAccentColor(clean) == null) {
+            show("Enter a 6-digit hex color like #19C6B3")
+            return
+        }
+        viewModelScope.launch { app.settingsDataStore.edit { it[keyAccent] = clean }; show("Accent color applied") }
+    }
+
+    fun setThemeFontScale(scale: Float) {
+        viewModelScope.launch { app.settingsDataStore.edit { it[keyFontScale] = scale.coerceIn(0.85f, 1.3f) } }
     }
 
     fun saveNotificationSettings(s: NotificationSettings) {
@@ -509,6 +682,16 @@ class SettingsAdminViewModel(graph: AppGraph, private val app: Application) : Ba
             val free = app.filesDir.freeSpace / (1024 * 1024)
             _storageText.value = "Database (incl. WAL): ${dbSize} KB\nModels stored: ${modelBytes / 1048576} MB\nFree device storage: $free MB"
             show("Storage metrics refreshed")
+        }
+    }
+
+    fun clearEngineCache() {
+        viewModelScope.launch {
+            val freed = graph.cacheEngine.clearAll()
+            val okHttpCacheDir = java.io.File(app.cacheDir, "okhttp_cache")
+            if (okHttpCacheDir.exists()) okHttpCacheDir.deleteRecursively()
+            measureStorage()
+            show("Cleared engine caches (${freed / 1024} KB index footprint freed)")
         }
     }
 

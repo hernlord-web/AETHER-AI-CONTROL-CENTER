@@ -1,0 +1,305 @@
+package com.aether.controlcenter.ui.screens
+
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.aether.controlcenter.network.*
+import com.aether.controlcenter.ui.BC
+import com.aether.controlcenter.ui.action
+import com.aether.controlcenter.ui.forItem
+import com.aether.controlcenter.ui.components.*
+import com.aether.controlcenter.ui.theme.AetherPrimary
+import com.aether.controlcenter.ui.theme.LocalExtendedColors
+import com.aether.controlcenter.ui.theme.LocalLiquidGlass
+import com.aether.controlcenter.ui.vm.VpnFrontViewModel
+
+@Composable
+fun VpnFrontScreen(vm: VpnFrontViewModel, onNavigate: (String) -> Unit = {}) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    val ext = LocalExtendedColors.current
+    val glass = LocalLiquidGlass.current
+    val engineStates by vm.engineStates.collectAsState()
+    val vpnState by vm.vpnState.collectAsState()
+    val proxyState by vm.proxyState.collectAsState()
+    val ipInfo by vm.ipInfo.collectAsState()
+    val options by vm.options.collectAsState()
+    val busyEngine by vm.busyEngine.collectAsState()
+    val ipChecking by vm.ipChecking.collectAsState()
+    val vpnPending by vm.vpnPending.collectAsState()
+
+    val vpnLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        // Android returns RESULT_OK (-1) when user approves VPN dialog
+        vm.onVpnPermissionResult(it.resultCode == android.app.Activity.RESULT_OK)
+    }
+    LaunchedEffect(vpnPending) {
+        val p = vpnPending ?: return@LaunchedEffect
+        val intent = android.net.VpnService.prepare(context)
+        if (intent != null) vpnLauncher.launch(intent) else vm.onVpnPermissionResult(true)
+    }
+
+    LaunchedEffect(Unit) {
+        if (vm.ipInfo.value.checkedAt == 0L && !com.aether.controlcenter.ui.theme.isRobolectricRuntime()) vm.checkIp(force = true)
+    }
+
+    // Keep globe auto-centered on country when a fresh IP result arrives
+    var centerToken by remember { mutableStateOf(0) }
+    LaunchedEffect(ipInfo.checkedAt) { if (ipInfo.checkedAt > 0L) centerToken++ }
+
+    var selectedTab by remember { mutableStateOf(0) } // 0 Aether, 1 SHARD, 2 Psiphon, 3 Lantern
+    var peerInput by remember(options[EngineId.AETHER]?.peer) { mutableStateOf(options[EngineId.AETHER]?.peer.orEmpty()) }
+    var insideInput by remember(proxyState.insideInput) { mutableStateOf(proxyState.insideInput) }
+    var showLogs by remember { mutableStateOf(false) }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        // Whalepunk globe + IP country card
+        item {
+            Box(
+                modifier = Modifier.fillMaxWidth().height(370.dp)
+                    .background(Color(0xFF0C1218).copy(alpha = if (glass.enabled) 0.82f else 1f), RoundedCornerShape(20.dp))
+                    .border(1.dp, Color(0xFFC9A05B).copy(alpha = 0.35f), RoundedCornerShape(20.dp))
+            ) {
+                WhalepunkGlobe(
+                    latitude = ipInfo.latitude,
+                    longitude = ipInfo.longitude,
+                    markerLabel = ipInfo.countryCode,
+                    accentColor = glass.accent,
+                    centerToken = centerToken,
+                    modifier = Modifier.fillMaxSize().padding(bottom = 26.dp)
+                )
+                // Top-left cartograph plate
+                Column(Modifier.align(Alignment.TopStart).padding(14.dp)) {
+                    Text("WHALE-OIL CARTOGRAPH", color = Color(0xFFC9A05B), style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                    Text("EXIT IP INTELLIGENCE", color = Color(0xFF8FA6AD), style = MaterialTheme.typography.labelSmall)
+                }
+                Row(Modifier.align(Alignment.TopEnd).padding(10.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SecondaryButton(action(BC.vpnFrontCenterGlobe.copy(id = "btn_globe_center")) { centerToken++ }, textOverride = "Center")
+                    PrimaryButton(action(BC.vpnFrontCheckIp, loading = ipChecking) { vm.checkIp(true) }, textOverride = if (ipChecking) "…" else "IP Check")
+                }
+                // Bottom IP readout strip
+                Row(
+                    Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                        .background(Color(0xE6121A22))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        val flag = IpIntelEngine.flagEmoji(ipInfo.countryCode)
+                        Text(
+                            if (ipInfo.ip.isNotBlank()) "$flag ${ipInfo.countryName.ifBlank { ipInfo.countryCode }} (${ipInfo.countryCode})" else if (ipChecking) "Locating exit country…" else "Country not resolved — tap IP Check",
+                            color = Color(0xFFF4E6C8), fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            if (ipInfo.ip.isNotBlank()) "${ipInfo.ip}  •  ${ipInfo.city.ifBlank { "—" }}  •  ${ipInfo.isp.ifBlank { ipInfo.org }.take(28)}" else (ipInfo.error ?: "Route: ${if (vpnState.connected) "System VPN" else "Direct / App Proxy"}"),
+                            color = Color(0xFF9BB2B8), style = MaterialTheme.typography.labelSmall, maxLines = 1
+                        )
+                    }
+                    StatusBadge(
+                        text = if (ipInfo.tunneled || vpnState.connected || proxyState.activeSocksPort > 0) "ROUTED" else "DIRECT",
+                        color = if (ipInfo.tunneled || vpnState.connected || proxyState.activeSocksPort > 0) ext.success else ext.warning
+                    )
+                }
+            }
+        }
+
+        // VPN Status strip
+        item {
+            DashboardCard {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Column {
+                        Text("VPN FRONT CONSOLE", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
+                        Text("Local SOCKS5 ports → Aether :18311 • Psiphon :18312 • SHARD :18313 • Lantern :18314", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    StatusBadge(
+                        if (vpnState.connected) "SYSTEM VPN ON" else if (engineStates.values.any { it.running }) "PROXY ACTIVE" else "OFF",
+                        if (vpnState.connected) ext.success else if (engineStates.values.any { it.running }) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (vpnState.uploadBps > 0 || vpnState.downloadBps > 0) {
+                    Text("TUN throughput ↑ ${vpnState.uploadBps / 1024} KB/s  ↓ ${vpnState.downloadBps / 1024} KB/s", style = MaterialTheme.typography.labelSmall, color = ext.success)
+                }
+            }
+        }
+
+        // Engine selector tabs — Aether FIRST and default
+        item {
+            val tabs = listOf("Aether (Front)", "SHARD Pool", "Psiphon", "Lantern")
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                tabs.forEachIndexed { i, t ->
+                    FilterChip(
+                        selected = selectedTab == i,
+                        onClick = { selectedTab = i },
+                        label = { Text(t, fontWeight = if (selectedTab == i) FontWeight.Bold else FontWeight.Normal) },
+                        modifier = Modifier.testTag("vpn_front_tab_$i")
+                    )
+                }
+            }
+        }
+
+        item {
+            val engine = listOf(EngineId.AETHER, EngineId.SHARD, EngineId.PSIPHON, EngineId.LANTERN)[selectedTab]
+            val st = engineStates[engine.key] ?: EngineUiState(engine.key, socksPort = engine.defaultSocksPort)
+            val opt = options[engine] ?: EngineOptions()
+            val isBusy = busyEngine == engine.key || st.starting || vpnState.connecting
+
+            DashboardCard(
+                title = when (engine) {
+                    EngineId.AETHER -> "Aether Core • WARP MASQUE / WireGuard / Gool / MIM"
+                    EngineId.SHARD -> "SHARD Pool • Xray fm/cs/fp Node Pool"
+                    EngineId.PSIPHON -> "Psiphon Tunnel Core • CDN / Direct / Region"
+                    EngineId.LANTERN -> "Lantern Radiance • Go Circumvention Core"
+                },
+                headerTrailing = { StatusBadge(if (st.running) "CONNECTED" else if (st.starting || isBusy) "STARTING" else if (st.error != null) "ERROR" else "STOPPED", statusColor(if (st.running) "CONNECTED" else if (st.starting) "STARTING" else if (st.error != null) "ERROR" else "IDLE")) }
+            ) {
+                if (engine == EngineId.AETHER) {
+                    Text("Transport", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                    val transports = listOf("masque" to "MASQUE", "masque_h2" to "MASQUE H2", "wg" to "WireGuard", "gool" to "Gool", "gool_classic" to "Gool Classic", "mim" to "MIM")
+                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        transports.forEach { (k, label) ->
+                            FilterChip(selected = opt.transport == k, onClick = { vm.updateOptions(engine) { o -> o.copy(transport = k) } }, label = { Text(label, style = MaterialTheme.typography.labelSmall) }, modifier = Modifier.testTag("aether_transport_$k"))
+                        }
+                    }
+                    Text("Upstream Chain (route Aether through another proxy)", style = MaterialTheme.typography.labelMedium)
+                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("" to "None", "socks5://127.0.0.1:18312" to "via Psiphon", "socks5://127.0.0.1:18313" to "via SHARD").forEach { (k, label) ->
+                            FilterChip(selected = opt.chainUpstream == k, onClick = { vm.updateOptions(engine) { o -> o.copy(chainUpstream = k) } }, label = { Text(label, style = MaterialTheme.typography.labelSmall) })
+                        }
+                    }
+                    OutlinedTextField(
+                        value = peerInput,
+                        onValueChange = { peerInput = it; vm.updateOptions(engine) { o -> o.copy(peer = it) } },
+                        label = { Text("Custom endpoint peer IP:port (optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("aether_peer_input")
+                    )
+                } else if (engine == EngineId.SHARD) {
+                    ToggleSwitch("Refresh remote SHARD pool from MSN-GUARD", opt.refreshShardRemote, { v -> vm.updateOptions(engine) { o -> o.copy(refreshShardRemote = v) } })
+                    var customLinks by remember { mutableStateOf(opt.customShardLinks) }
+                    OutlinedTextField(
+                        value = customLinks,
+                        onValueChange = { customLinks = it; vm.updateOptions(engine) { o -> o.copy(customShardLinks = it) } },
+                        label = { Text("Custom VLESS/Trojan/VMess/SS links (blank = pool)") },
+                        minLines = 2, maxLines = 4,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                } else if (engine == EngineId.PSIPHON) {
+                    Text("Egress country region", style = MaterialTheme.typography.labelMedium)
+                    val regions = listOf("" to "Auto", "US" to "US", "DE" to "DE", "NL" to "NL", "GB" to "UK", "FR" to "FR", "CA" to "CA", "JP" to "JP", "SG" to "SG")
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        regions.forEach { (k, label) ->
+                            FilterChip(selected = opt.region == k, onClick = { vm.updateOptions(engine) { o -> o.copy(region = k) } }, label = { Text(label) })
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("auto" to "Auto", "cdn" to "CDN", "direct" to "Direct").forEach { (k, label) ->
+                            FilterChip(selected = opt.psiphonShape == k, onClick = { vm.updateOptions(engine) { o -> o.copy(psiphonShape = k) } }, label = { Text(label) })
+                        }
+                    }
+                } else {
+                    Text("Lantern radiance runs its own local SOCKS5/HTTP proxy on 127.0.0.1:18314 and finds circumvention peers automatically.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+
+                if (st.detail.isNotBlank() || st.error != null) {
+                    Text(st.error ?: st.detail, style = MaterialTheme.typography.bodySmall, color = if (st.error != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (st.exitIp.isNotBlank()) {
+                    Text("Engine exit: ${st.exitIp}  •  Country ${st.exitCountry.ifBlank { "?" }}", style = MaterialTheme.typography.labelMedium, color = ext.success)
+                }
+
+                FlowRowCompact {
+                    PrimaryButton(action(BC.vpnFrontConnectVpn.forItem(engine.key), loading = isBusy) { vm.connectVpn(engine) }, textOverride = "System VPN")
+                    SecondaryButton(action(BC.vpnFrontConnectProxy.forItem(engine.key), enabled = !isBusy, loading = isBusy) { vm.connectProxy(engine) }, textOverride = "Proxy Only")
+                    DangerButton(action(BC.vpnFrontStop.forItem(engine.key), enabled = st.running || st.starting || vpnState.connected) { vm.stopEngine(engine) }, textOverride = "Stop")
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { showLogs = !showLogs }, modifier = Modifier.testTag("btn_engine_logs_toggle")) { Text(if (showLogs) "Hide Core Logs" else "Show Core Logs (${st.logs.size})") }
+                    TextButton(onClick = { clipboard.setText(AnnotatedString(st.logs.joinToString("\n"))); android.widget.Toast.makeText(context, "Engine logs copied", android.widget.Toast.LENGTH_SHORT).show() }, enabled = st.logs.isNotEmpty(), modifier = Modifier.testTag("btn_copy_engine_logs")) { Text("Copy Logs") }
+                }
+                if (showLogs && st.logs.isNotEmpty()) {
+                    SelectionContainer {
+                        Text(st.logs.takeLast(45).joinToString("\n"), fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelSmall, modifier = Modifier.fillMaxWidth().background(Color(0xFF090D12)).padding(8.dp))
+                    }
+                }
+            }
+        }
+
+        // Telegram-style Inside Proxy & App Total Proxy
+        item {
+            DashboardCard(title = "Inside Proxy & App Total Proxy (Telegram-style)") {
+                Text("Paste a SOCKS5 link, host:port, tg://proxy or https://t.me/proxy link. 'Open in Telegram' sends it straight into Telegram's own proxy settings, just like Telegram inside proxy.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                OutlinedTextField(
+                    value = insideInput,
+                    onValueChange = { insideInput = it },
+                    label = { Text("socks5://host:1080  or  tg://proxy?server=…&port=…&secret=…") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("inside_proxy_input")
+                )
+                FlowRowCompact {
+                    PrimaryButton(action(BC.proxyInsideSave, enabled = insideInput.isNotBlank(), loading = proxyState.checking) { vm.applyInsideProxy(insideInput) }, textOverride = "Apply to App")
+                    SecondaryButton(action(BC.proxyOpenTelegram, enabled = insideInput.isNotBlank()) { vm.openTelegramProxy(insideInput) }, textOverride = "Open in Telegram")
+                    SecondaryButton(action(BC.proxyInsideVerify, loading = proxyState.checking) { vm.verifyProxy() }, textOverride = "Verify Route")
+                    SecondaryButton(action(BC.proxyInsideSave.copy(id = "btn_proxy_share_tg")) {
+                        val url = vm.shareTelegramProxy(insideInput)
+                        if (url != null) {
+                            val send = Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_TEXT, url) }
+                            context.startActivity(Intent.createChooser(send, "Share Proxy Link"))
+                        }
+                    }, textOverride = "Share Link")
+                }
+                Text("App HTTP route source:", style = MaterialTheme.typography.labelMedium)
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    ProxySourceMode.entries.forEach { m ->
+                        FilterChip(selected = proxyState.mode == m.name, onClick = { vm.setProxyMode(m) }, label = { Text(m.label, style = MaterialTheme.typography.labelSmall) }, modifier = Modifier.testTag("proxy_mode_${m.name}"))
+                    }
+                }
+                ToggleSwitch(
+                    label = "App Total Proxy (All App + WebView)",
+                    subtitle = "Routes bots, monitor, search AND in-app browser traffic through the selected proxy route",
+                    checked = proxyState.appTotalProxy,
+                    onCheckedChange = { vm.setTotalProxy(it) },
+                    enabled = proxyState.appTotalProxy || proxyState.activeSocksPort > 0 || proxyState.insideLabel.isNotBlank()
+                )
+                Text(proxyState.statusText, style = MaterialTheme.typography.bodySmall, color = if (proxyState.verified == false) MaterialTheme.colorScheme.error else ext.success)
+                if (proxyState.webviewProxyApplied) Text("WebView ProxyOverride: ACTIVE", style = MaterialTheme.typography.labelSmall, color = ext.success)
+            }
+        }
+
+        // Quick links to related engines
+        item {
+            DashboardCard(title = "More Engines & Tools") {
+                FlowRowCompact {
+                    SecondaryButton(action(BC.dashOpenModels.copy(id = "btn_vpn_open_subs")) { onNavigate("subscriptions") }, textOverride = "V2Ray Subscriptions")
+                    SecondaryButton(action(BC.huntStartSub.copy(id = "btn_vpn_open_hunter_nav")) { onNavigate("active_search") }, textOverride = "Active AI Discovery (LLM)")
+                    SecondaryButton(action(BC.dashOpenModels.copy(id = "btn_vpn_open_apis_nav")) { onNavigate("api_providers") }, textOverride = "Free/Custom API Providers")
+                }
+            }
+        }
+    }
+}

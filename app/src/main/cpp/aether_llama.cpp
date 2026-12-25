@@ -33,6 +33,10 @@ constexpr int   N_THREADS_HEADROOM      = 2;
 
 static int g_n_ctx = 4096;
 static int g_n_threads = 4;
+static float g_temp = 0.7f;
+static float g_top_p = 0.95f;
+static int g_top_k = 40;
+static float g_rep_penalty = 1.1f;
 constexpr int   OVERFLOW_HEADROOM       = 4;
 constexpr int   BATCH_SIZE              = 512;
 constexpr float DEFAULT_SAMPLER_TEMP    = 0.7f;
@@ -106,10 +110,28 @@ static llama_context *init_context(llama_model *model, const int n_ctx = g_n_ctx
     return context;
 }
 
-static common_sampler *new_sampler(float temp) {
+static common_sampler *new_sampler(float temp, float topP, int topK, float repPenalty) {
     common_params_sampling sparams;
     sparams.temp = temp;
+    sparams.top_p = topP;
+    sparams.top_k = topK;
+    sparams.min_p = 0.0f;
+    sparams.penalty_repeat = repPenalty;
+    sparams.penalty_last_n = 64;
     return common_sampler_init(g_model, sparams);
+}
+
+extern "C"
+JNIEXPORT void JNICALL
+Java_com_aether_controlcenter_ai_LlamaNativeBridge_nativeSetSampling(JNIEnv * /*env*/, jobject /*unused*/, jfloat temp, jfloat topP, jint topK, jfloat penaltyRepeat) {
+    g_temp = temp < 0.0f ? 0.0f : (temp > 2.0f ? 2.0f : temp);
+    g_top_p = topP < 0.05f ? 0.05f : (topP > 1.0f ? 1.0f : topP);
+    g_top_k = topK < 0 ? 0 : (topK > 500 ? 500 : topK);
+    g_rep_penalty = penaltyRepeat < 1.0f ? 1.0f : (penaltyRepeat > 2.0f ? 2.0f : penaltyRepeat);
+    if (g_model && g_sampler) {
+        common_sampler_free(g_sampler);
+        g_sampler = new_sampler(g_temp, g_top_p, g_top_k, g_rep_penalty);
+    }
 }
 
 extern "C"
@@ -122,7 +144,7 @@ Java_com_aether_controlcenter_ai_LlamaNativeBridge_nativePrepare(JNIEnv * /*env*
     g_context = context;
     g_batch = common_batch(context);
     g_chat_templates = common_chat_templates_init(g_model, "");
-    g_sampler = new_sampler(DEFAULT_SAMPLER_TEMP);
+    g_sampler = new_sampler(g_temp, g_top_p, g_top_k, g_rep_penalty);
     return 0;
 }
 

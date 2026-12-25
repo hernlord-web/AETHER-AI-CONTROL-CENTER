@@ -10,6 +10,7 @@ import com.aether.controlcenter.util.HttpClients
 import com.aether.controlcenter.util.HttpClients.awaitResponse
 import com.aether.controlcenter.util.appJson
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -47,9 +48,24 @@ class WebMonitorService(
     private val db: AetherDatabase,
     private val notifications: NotificationCenter,
     private val zeroTrust: ZeroTrust,
+    private val context: android.content.Context? = null,
     private val proxyProvider: () -> java.net.Proxy?
 ) {
-    private val client by lazy { HttpClients.proxiedClient(proxyProvider(), 20, 30) }
+    private val clients = ConcurrentHashMap<String, okhttp3.OkHttpClient>()
+    private fun client(): okhttp3.OkHttpClient {
+        val p = proxyProvider()
+        val key = p?.address()?.toString() ?: "direct"
+        return clients.getOrPut(key) { HttpClients.proxiedClient(p, 20, 30) }
+    }
+
+    /** Area-picked SPA sites are checked through a JS-enabled WebView DOM so updates to dynamic regions are caught. */
+    fun setJsRender(siteId: String, enabled: Boolean) {
+        val prefs = context?.getSharedPreferences("aether_monitor_js_sites", android.content.Context.MODE_PRIVATE) ?: return
+        prefs.edit().let { e -> if (enabled) e.putBoolean("js_$siteId", true) else e.remove("js_$siteId"); e.apply() }
+    }
+
+    fun isJsRender(siteId: String): Boolean =
+        context?.getSharedPreferences("aether_monitor_js_sites", android.content.Context.MODE_PRIVATE)?.getBoolean("js_$siteId", false) ?: false
     private val checkMutex = Mutex()
     private val robotsCache = ConcurrentHashMap<String, Pair<Long, String>>()
     private val lastHostFetchAt = ConcurrentHashMap<String, Long>()
@@ -158,21 +174,41 @@ class WebMonitorService(
     private fun parseConditions(json: String): ConditionGroup =
         runCatching { appJson.decodeFromString(ConditionGroup.serializer(), json) }.getOrDefault(ConditionGroup())
 
+    private suspend fun currentRingtoneUri(): String? = context?.let {
+        runCatching { MonitorSettingsStore(it).settings.first().let { st -> if (st.notifyOnChanges) st.ringtoneUri else null } }.getOrNull()
+    }
+
     private suspend fun fetchHtml(url: String): String {
         val req = okhttp3.Request.Builder().url(url)
             .header("User-Agent", "AetherControlCenter/1.0 (Web Monitor; respects robots.txt)")
             .header("Accept", "text/html,application/xhtml+xml")
             .build()
-        val resp = client.newBuilder().connectTimeout(20, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS)
+        val resp = client().newBuilder().connectTimeout(20, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS)
             .build().newCall(req).awaitResponse()
         resp.use { r ->
             if (r.code == 401 || r.code == 403 || r.code == 429 || !r.isSuccessful) {
                 throw IllegalStateException("HTTP ${r.code} while fetching monitored page")
             }
-            val body = r.body?.string() ?: throw IllegalStateException("Empty response body")
-            if (body.length > 8 * 1024 * 1024) throw IllegalStateException("Page HTML exceeds 8MB safety limit")
-            return body
+            val bytes = r.body?.bytes() ?: throw IllegalStateException("Empty response body")
+            if (bytes.size > 8 * 1024 * 1024) throw IllegalStateException("Page HTML exceeds 8MB safety limit")
+            val cs = detectCharset(bytes, r.header("Content-Type"))
+            return String(bytes, cs)
         }
+    }
+
+    internal fun detectCharset(bytes: ByteArray, contentType: String?): java.nio.charset.Charset {
+        Regex("charset=([A-Za-z0-9_\\-]+)", RegexOption.IGNORE_CASE).find(contentType.orEmpty())?.let {
+            runCatching { return java.nio.charset.Charset.forName(it.groupValues[1]) }
+        }
+        if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) return Charsets.UTF_8
+        if (bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) return Charsets.UTF_16LE
+        if (bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) return Charsets.UTF_16BE
+        val head = String(bytes, 0, minOf(bytes.size, 8192), Charsets.ISO_8859_1)
+        val m1 = Regex("<meta[^>]+charset=[\"']?([A-Za-z0-9_\\-]+)", RegexOption.IGNORE_CASE).find(head)
+        if (m1 != null) runCatching { return java.nio.charset.Charset.forName(m1.groupValues[1]) }
+        val m2 = Regex("content-type[^>]+charset=([A-Za-z0-9_\\-]+)", RegexOption.IGNORE_CASE).find(head)
+        if (m2 != null) runCatching { return java.nio.charset.Charset.forName(m2.groupValues[1]) }
+        return Charsets.UTF_8
     }
 
     private suspend fun ensureRobotsAllowed(url: String): String? {
@@ -224,8 +260,12 @@ class WebMonitorService(
                         politeThrottle(URI(site.url).host ?: site.url)
                     }
 
+                    var renderedJs = false
                     val html = htmlOverride ?: try {
-                        fetchHtml(site.url)
+                        if (isJsRender(site.id) && context != null) {
+                            val dom = runCatching { HeadlessWebViewChecker.renderHtml(context, site.url, timeoutMs = 42_000L) }.getOrNull()
+                            if (!dom.isNullOrBlank()) { renderedJs = true; dom } else fetchHtml(site.url)
+                        } else fetchHtml(site.url)
                     } catch (e: Exception) {
                         db.monitorDao().upsertSite(site.copy(lastCheckAt = now, lastStatus = "ERROR", lastError = e.message?.take(300)))
                         notifications.notify(NotifyCategories.WEB, "Monitor check failed: ${site.name}", e.message?.take(160).orEmpty(), 1, "monitor-fail:$siteId")
@@ -302,7 +342,8 @@ class WebMonitorService(
                                     "$summary\n${newValue.take(160)}${if (reasons.isNotEmpty()) "\nTriggered: ${reasons.joinToString()}" else ""}",
                                     if (!group.isEmpty() && condOk) 2 else 1,
                                     "change:${t.id}:$newHash",
-                                    24 * 3600_000
+                                    24 * 3600_000,
+                                    currentRingtoneUri()
                                 )
                             }
                         } else {
@@ -313,6 +354,7 @@ class WebMonitorService(
                             }
                         }
                     }
+                    if (renderedJs) messages.add(0, "Checked via live JavaScript DOM rendering")
                     val newStatus = when {
                         errors > 0 -> "ERROR"
                         notFound > 0 && checked > 0 -> "PARTIAL_NOT_FOUND"

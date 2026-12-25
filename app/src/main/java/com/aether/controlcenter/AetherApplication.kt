@@ -4,8 +4,13 @@ import android.app.Application
 import com.aether.controlcenter.ai.AIModelEngine
 import com.aether.controlcenter.ai.LlamaCppModelEngine
 import com.aether.controlcenter.ai.ModelManagerService
+import com.aether.controlcenter.ai.WebSearchService
+import com.aether.controlcenter.ai.RemoteLlmClient
+import com.aether.controlcenter.ai.LlmCompletionService
 import com.aether.controlcenter.bot.BotManager
 import com.aether.controlcenter.bot.PersonaService
+import com.aether.controlcenter.bot.ReferenceService
+import com.aether.controlcenter.bot.ProactiveService
 import com.aether.controlcenter.data.db.AetherDatabase
 import com.aether.controlcenter.knowledge.KnowledgeEngine
 import com.aether.controlcenter.knowledge.LinkIntelligence
@@ -23,6 +28,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
 class AppGraph(private val app: Application) {
+    val publicContext: android.content.Context get() = app.applicationContext
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val db: AetherDatabase by lazy { AetherDatabase.build(app) }
     val zeroTrust: ZeroTrust by lazy { ZeroTrust(app, db) }
@@ -32,21 +38,35 @@ class AppGraph(private val app: Application) {
     val knowledgeEngine: KnowledgeEngine by lazy { KnowledgeEngine(app, db) }
     val linkIntelligence: LinkIntelligence by lazy { LinkIntelligence(knowledgeEngine) }
     val xrayProcess: XrayProcessManager by lazy { XrayProcessManager(app) }
-    val networkManager: NetworkManagerService by lazy { NetworkManagerService(app, db, zeroTrust, notificationCenter, xrayProcess) }
-    val subscriptionService: SubscriptionService by lazy { SubscriptionService(app, db, zeroTrust) }
-    val webMonitor: WebMonitorService by lazy { WebMonitorService(db, notificationCenter, zeroTrust) { networkManager.activeProxyForHttp() } }
+    val multiEngine: com.aether.controlcenter.network.MultiEngineManager by lazy { com.aether.controlcenter.network.MultiEngineManager(app) }
+    val networkManager: NetworkManagerService by lazy { NetworkManagerService(app, db, zeroTrust, notificationCenter, xrayProcess, multiEngine) }
+    val proxyEngine: com.aether.controlcenter.network.ProxyEngine by lazy { com.aether.controlcenter.network.ProxyEngine(app, multiEngine, xrayProcess) }
+    val ipIntel: com.aether.controlcenter.network.IpIntelEngine by lazy { com.aether.controlcenter.network.IpIntelEngine { proxyEngine.effectiveProxy() } }
+    val cacheEngine: com.aether.controlcenter.util.CacheEngine by lazy { com.aether.controlcenter.util.CacheEngine(app) }
+    val subscriptionService: SubscriptionService by lazy { SubscriptionService(app, db, zeroTrust, proxyProvider = { proxyEngine.effectiveProxy() }) }
+    val subHunter: com.aether.controlcenter.network.SubscriptionHunterEngine by lazy { com.aether.controlcenter.network.SubscriptionHunterEngine(app, webSearch, subscriptionService, cacheEngine) { proxyEngine.effectiveProxy() } }
+    val webSearch: WebSearchService by lazy { WebSearchService(proxyProvider = { proxyEngine.effectiveProxy() }) }
+    val remoteLlm: RemoteLlmClient by lazy { RemoteLlmClient { proxyEngine.effectiveProxy() } }
+    val llmCompletion: LlmCompletionService by lazy { LlmCompletionService(app, db, aiEngine, modelManager, webSearch, remoteLlm) }
+    val webMonitor: WebMonitorService by lazy { WebMonitorService(db, notificationCenter, zeroTrust, context = app, proxyProvider = { proxyEngine.effectiveProxy() }) }
+    val activeDiscovery: com.aether.controlcenter.ai.ActiveDiscoveryEngine by lazy {
+        com.aether.controlcenter.ai.ActiveDiscoveryEngine(app, db, llmCompletion, webSearch, remoteLlm, subHunter, modelManager, cacheEngine, proxyProvider = { proxyEngine.effectiveProxy() })
+    }
 
     lateinit var queueEngine: QueueEngine
         private set
     lateinit var botManager: BotManager
         private set
     val personaService: PersonaService by lazy { PersonaService(db, aiEngine, knowledgeEngine, zeroTrust) }
+    val referenceService: ReferenceService by lazy { ReferenceService(app, db, knowledgeEngine, botManager, llmCompletion, notificationCenter, zeroTrust) { networkManager.activeProxyForHttp() } }
+    val proactiveService: ProactiveService by lazy { ProactiveService(db, botManager, llmCompletion, queueEngine, notificationCenter, zeroTrust) }
 
     init {
-        queueEngine = QueueEngine(db, aiEngine, knowledgeEngine, linkIntelligence, notificationCenter, zeroTrust) { botManager }
-        botManager = BotManager(app, db, zeroTrust, notificationCenter, { networkManager.activeProxyForHttp() }) { task ->
+        queueEngine = QueueEngine(db, aiEngine, knowledgeEngine, linkIntelligence, notificationCenter, zeroTrust, llmCompletionProvider = { llmCompletion }, botManagerProvider = { botManager })
+        botManager = BotManager(app, db, zeroTrust, notificationCenter, { proxyEngine.effectiveProxy() }) { task ->
             queueEngine.enqueueIncoming(task)
         }
+        networkManager.externalProxyHook = { proxyEngine.effectiveProxy() }
     }
 
     fun initializeAsync() {

@@ -19,6 +19,8 @@ import com.aether.controlcenter.ui.ActionBus
 import com.aether.controlcenter.ui.ActionSpec
 import com.aether.controlcenter.ui.ButtonContract
 import com.aether.controlcenter.ui.theme.LocalExtendedColors
+import com.aether.controlcenter.ui.theme.LocalLiquidGlass
+import com.aether.controlcenter.ui.theme.liquidGlass
 import androidx.compose.material3.Button as M3Button
 import androidx.compose.material3.OutlinedButton as M3OutlinedButton
 import androidx.compose.material3.IconButton as M3IconButton
@@ -28,8 +30,9 @@ fun PrimaryButton(action: ActionSpec, modifier: Modifier = Modifier, textOverrid
     M3Button(
         onClick = { action.invoke() },
         enabled = action.enabled && !action.loading,
-        modifier = modifier.testTag(action.contract.id),
-        shape = RoundedCornerShape(12.dp),
+        modifier = modifier.liquidGlass(14.dp, MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.primary, interactive = true).testTag(action.contract.id),
+        shape = RoundedCornerShape(14.dp),
+        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary.copy(alpha = if (LocalLiquidGlass.current.enabled) 0.82f else 1f)),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)
     ) {
         if (action.loading) {
@@ -48,8 +51,9 @@ fun SecondaryButton(action: ActionSpec, modifier: Modifier = Modifier, textOverr
     M3OutlinedButton(
         onClick = { action.invoke() },
         enabled = action.enabled && !action.loading,
-        modifier = modifier.testTag(action.contract.id),
-        shape = RoundedCornerShape(12.dp),
+        modifier = modifier.liquidGlass(14.dp, MaterialTheme.colorScheme.surface, MaterialTheme.colorScheme.secondary, interactive = true).testTag(action.contract.id),
+        shape = RoundedCornerShape(14.dp),
+        colors = androidx.compose.material3.ButtonDefaults.outlinedButtonColors(containerColor = MaterialTheme.colorScheme.surface.copy(alpha = if (LocalLiquidGlass.current.enabled) 0.36f else 1f)),
         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 9.dp)
     ) {
         if (action.loading) {
@@ -68,8 +72,8 @@ fun DangerButton(action: ActionSpec, modifier: Modifier = Modifier, textOverride
     M3Button(
         onClick = { action.invoke() },
         enabled = action.enabled && !action.loading,
-        modifier = modifier.testTag(action.contract.id),
-        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error, contentColor = MaterialTheme.colorScheme.onError),
+        modifier = modifier.liquidGlass(14.dp, MaterialTheme.colorScheme.errorContainer, MaterialTheme.colorScheme.error, interactive = true).testTag(action.contract.id),
+        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error.copy(alpha = if (LocalLiquidGlass.current.enabled) 0.85f else 1f), contentColor = MaterialTheme.colorScheme.onError),
         shape = RoundedCornerShape(12.dp)
     ) {
         Icon(action.contract.icon, contentDescription = null, modifier = Modifier.size(17.dp))
@@ -120,11 +124,12 @@ fun statusColor(status: String): androidx.compose.ui.graphics.Color {
 
 @Composable
 fun DashboardCard(title: String? = null, modifier: Modifier = Modifier, headerTrailing: (@Composable RowScope.() -> Unit)? = null, content: @Composable ColumnScope.() -> Unit) {
+    val glass = LocalLiquidGlass.current
     Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = if (glass.enabled) MaterialTheme.colorScheme.surface.copy(alpha = 0.45f) else MaterialTheme.colorScheme.surface),
+        shape = RoundedCornerShape(18.dp),
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
-        modifier = modifier.fillMaxWidth()
+        modifier = modifier.liquidGlass(18.dp, MaterialTheme.colorScheme.surface, MaterialTheme.colorScheme.primary, interactive = false).fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (title != null) {
@@ -237,12 +242,12 @@ fun ConfirmationDialog(title: String, message: String, confirmAction: ActionSpec
 
 @Composable
 fun BottomNavigation(selectedRoute: String, onNavigate: (String) -> Unit, onOpenDrawer: () -> Unit) {
-    NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
+    NavigationBar(containerColor = MaterialTheme.colorScheme.surface.copy(alpha = if (LocalLiquidGlass.current.enabled) 0.72f else 1f), modifier = Modifier.liquidGlass(0.dp, MaterialTheme.colorScheme.surface, MaterialTheme.colorScheme.primary, strong = true)) {
         val items = listOf(
-            Triple(com.aether.controlcenter.ui.BC.navDashboard, "dashboard", "Dashboard"),
-            Triple(com.aether.controlcenter.ui.BC.navAi, "ai_studio", "AI Studio"),
-            Triple(com.aether.controlcenter.ui.BC.navBots, "bots", "Bots"),
-            Triple(com.aether.controlcenter.ui.BC.navMonitor, "monitor", "Monitor")
+            Triple(com.aether.controlcenter.ui.BC.navAether, "vpn_front", "VPN"),
+            Triple(com.aether.controlcenter.ui.BC.navDashboard, "dashboard", "Home"),
+            Triple(com.aether.controlcenter.ui.BC.navAi, "ai_studio", "Studio"),
+            Triple(com.aether.controlcenter.ui.BC.navBots, "bots", "Bots")
         )
         items.forEach { (contract, route, label) ->
             NavigationBarItem(
@@ -283,7 +288,7 @@ fun TopAppBar(title: String, onMenuClick: () -> Unit, onNotificationsClick: () -
                 }
             }
         },
-        colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background)
+        colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background.copy(alpha = if (LocalLiquidGlass.current.enabled) 0.72f else 1f))
     )
 }
 

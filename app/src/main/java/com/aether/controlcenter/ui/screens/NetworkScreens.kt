@@ -166,6 +166,12 @@ fun NetworkManagerScreen(vm: NetworkViewModel, onNavigate: (String) -> Unit) {
 
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
+            DashboardCard(title = "Aether, SHARD, Lantern & Psiphon Engines", headerTrailing = { StatusBadge("4 BUNDLED CORES", LocalExtendedColors.current.success) }) {
+                Text("Run the native Aether (WARP MASQUE/WireGuard), SHARD (fm/cs/fp pool), Lantern and Psiphon cores directly — as System VPN (TUN) or app-level proxy.", style = MaterialTheme.typography.bodySmall)
+                PrimaryButton(action(BC.netOpenSubs.copy(id = "btn_open_aether_engines_from_net")) { onNavigate("aether_engine") }, textOverride = "Open Aether Engine & VPN Cores")
+            }
+        }
+        item {
             DashboardCard(title = "Unified Network Providers", headerTrailing = { StatusBadge(if (vpn.connected) "VPN RUNNING" else "VPN STOPPED", statusColor(if (vpn.connected) "CONNECTED" else "IDLE")) }) {
                 ChoiceChips(options = vm.providers.map { p -> p.id to if (p.bundledAvailable) p.displayName else "${p.displayName} (Unavailable)" }, selected = selectedProvider, onSelect = { selectedProvider = it })
                 val st = statuses[selectedProvider]

@@ -28,6 +28,15 @@ class MonitorCheckWorker(appContext: Context, params: WorkerParameters) : Corout
     }.getOrDefault(Result.retry())
 }
 
+class ReferenceProactiveWorker(appContext: Context, params: WorkerParameters) : CoroutineWorker(appContext, params) {
+    override suspend fun doWork(): Result = runCatching {
+        val graph = (applicationContext as AetherApplication).graph
+        graph.referenceService.syncDueSources()
+        graph.proactiveService.runDueRules()
+        Result.success()
+    }.getOrDefault(Result.retry())
+}
+
 class SubscriptionUpdateWorker(appContext: Context, params: WorkerParameters) : CoroutineWorker(appContext, params) {
     override suspend fun doWork(): Result = runCatching {
         val graph = (applicationContext as AetherApplication).graph
@@ -75,6 +84,11 @@ object Scheduler {
             "aether_subscription_updates",
             ExistingPeriodicWorkPolicy.KEEP,
             PeriodicWorkRequestBuilder<SubscriptionUpdateWorker>(1, TimeUnit.HOURS).setConstraints(constraints).build()
+        )
+        wm.enqueueUniquePeriodicWork(
+            "aether_ref_proactive",
+            ExistingPeriodicWorkPolicy.UPDATE,
+            PeriodicWorkRequestBuilder<ReferenceProactiveWorker>(15, TimeUnit.MINUTES).setConstraints(constraints).build()
         )
         wm.enqueueUniquePeriodicWork(
             "aether_knowledge_maintenance",

@@ -1,5 +1,6 @@
 package com.aether.controlcenter.data.db
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -16,6 +17,11 @@ data class ModelEntity(
     val tensorCount: Long,
     val contextSize: Int,
     val threads: Int,
+    @ColumnInfo(defaultValue = "512") val maxTokens: Int = 512,
+    @ColumnInfo(defaultValue = "0.7") val temperature: Float = 0.7f,
+    @ColumnInfo(defaultValue = "0.95") val topP: Float = 0.95f,
+    @ColumnInfo(defaultValue = "40") val topK: Int = 40,
+    @ColumnInfo(defaultValue = "1.1") val repeatPenalty: Float = 1.1f,
     val status: String = "IMPORTED",
     val lastError: String? = null,
     val importedAt: Long = System.currentTimeMillis()
@@ -41,6 +47,8 @@ data class BotEntity(
     val lastError: String? = null,
     val lastUpdateId: Long = 0L,
     val lastSyncAt: Long? = null,
+    @ColumnInfo(defaultValue = "3") val pollIntervalMinutes: Int = 3,
+    @ColumnInfo(defaultValue = "''") val apiBaseUrl: String = "",
     val createdAt: Long = System.currentTimeMillis()
 )
 
@@ -304,5 +312,64 @@ data class NetworkEventEntity(
     val success: Boolean = true,
     val uploadBytes: Long = 0,
     val downloadBytes: Long = 0,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "reference_sources")
+data class ReferenceSourceEntity(
+    @PrimaryKey val id: String,
+    val handle: String,
+    @ColumnInfo(defaultValue = "''") val label: String = "",
+    @ColumnInfo(defaultValue = "''") val feedUrl: String = "",
+    @ColumnInfo(defaultValue = "1") val enabled: Boolean = true,
+    @ColumnInfo(defaultValue = "60") val intervalMinutes: Int = 60,
+    @ColumnInfo(defaultValue = "3") val maxItemsPerRun: Int = 3,
+    @ColumnInfo(defaultValue = "0") val autoPostEnabled: Boolean = false,
+    val targetBotId: String? = null,
+    @ColumnInfo(defaultValue = "''") val targetChannelId: String = "",
+    @ColumnInfo(defaultValue = "1") val llmRewrite: Boolean = true,
+    val personaId: String? = null,
+    @ColumnInfo(defaultValue = "'[]'") val seenIdsJson: String = "[]",
+    val lastSyncAt: Long? = null,
+    @ColumnInfo(defaultValue = "'IDLE'") val lastStatus: String = "IDLE",
+    val lastError: String? = null,
+    @ColumnInfo(defaultValue = "0") val postsCollected: Int = 0,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "proactive_rules")
+data class ProactiveRuleEntity(
+    @PrimaryKey val id: String,
+    val name: String,
+    val actionType: String, // X_POST, TELEGRAM_POST, DISCORD_POST
+    val botId: String,
+    @ColumnInfo(defaultValue = "''") val targetId: String = "",
+    val topic: String,
+    @ColumnInfo(defaultValue = "''") val referenceHandles: String = "",
+    val personaId: String? = null,
+    @ColumnInfo(defaultValue = "60") val intervalMinutes: Int = 60,
+    @ColumnInfo(defaultValue = "0") val requireApproval: Boolean = false,
+    @ColumnInfo(defaultValue = "1") val enabled: Boolean = true,
+    val lastRunAt: Long? = null,
+    @ColumnInfo(defaultValue = "0") val nextRunAt: Long = 0L,
+    @ColumnInfo(defaultValue = "'IDLE'") val lastStatus: String = "IDLE",
+    val lastResult: String? = null,
+    val lastError: String? = null,
+    @ColumnInfo(defaultValue = "0") val runsCount: Int = 0,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+
+@Entity(tableName = "api_profiles")
+data class ApiProfileEntity(
+    @PrimaryKey val id: String,
+    val name: String,
+    @ColumnInfo(defaultValue = "'OPENAI'") val provider: String = "OPENAI", // OPENAI, OLLAMA
+    val baseUrl: String,
+    @ColumnInfo(defaultValue = "''") val apiKeyCipher: String = "",
+    val model: String,
+    @ColumnInfo(defaultValue = "1024") val maxTokens: Int = 1024,
+    @ColumnInfo(defaultValue = "0.7") val temperature: Float = 0.7f,
+    @ColumnInfo(defaultValue = "0") val isActive: Boolean = false,
     val createdAt: Long = System.currentTimeMillis()
 )

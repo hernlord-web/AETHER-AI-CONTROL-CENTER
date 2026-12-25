@@ -63,18 +63,48 @@ private val LightScheme = lightColorScheme(
 data class ExtendedColors(val success: Color, val warning: Color, val errorSoft: Color)
 val LocalExtendedColors = staticCompositionLocalOf { ExtendedColors(AetherSuccess, AetherWarning, AetherError) }
 
+fun parseAccentColor(hex: String?): Color? {
+    val clean = hex?.trim()?.removePrefix("#") ?: return null
+    if (!clean.matches(Regex("^[0-9A-Fa-f]{6}$"))) return null
+    return Color(0xFF000000L or clean.toLong(16))
+}
+
+private fun mixColors(fg: Color, bg: Color, ratio: Float): Color = Color(
+    red = bg.red * (1f - ratio) + fg.red * ratio,
+    green = bg.green * (1f - ratio) + fg.green * ratio,
+    blue = bg.blue * (1f - ratio) + fg.blue * ratio,
+    alpha = 1f
+)
+
 @Composable
-fun AetherTheme(themeMode: String = "DARK", content: @Composable () -> Unit) {
+fun AetherTheme(themeMode: String = "DARK", accentColorHex: String = "19C6B3", fontScale: Float = 1f, liquidGlass: Boolean = true, glassStyle: String = "CYBER", content: @Composable () -> Unit) {
     val dark = when (themeMode.uppercase()) {
         "LIGHT" -> false
         "SYSTEM" -> isSystemInDarkTheme()
         else -> true
     }
+    val accent = parseAccentColor(accentColorHex) ?: AetherPrimary
+    val scheme = if (dark) {
+        val onAcc = if (accent.red * 0.299f + accent.green * 0.587f + accent.blue * 0.114f > 0.62f) Color(0xFF061C19) else Color.White
+        DarkScheme.copy(primary = accent, onPrimary = onAcc, primaryContainer = mixColors(accent, AetherSurface, 0.30f), onPrimaryContainer = accent)
+    } else {
+        DarkScheme.copy(
+            primary = accent, onPrimary = Color.White,
+            primaryContainer = mixColors(accent, Color.White, 0.20f), onPrimaryContainer = Color(0xFF101216),
+            background = Color(0xFFF4F6FA), onBackground = Color(0xFF14181E),
+            surface = Color.White, onSurface = Color(0xFF14181E),
+            surfaceVariant = Color(0xFFE9EDF4), onSurfaceVariant = Color(0xFF4A5260),
+            outline = Color(0xFFD0D6E0)
+        )
+    }
+    val baseDensity = androidx.compose.ui.platform.LocalDensity.current
     MaterialTheme(
-        colorScheme = if (dark) DarkScheme else LightScheme,
+        colorScheme = scheme,
         content = {
             CompositionLocalProvider(
                 LocalExtendedColors provides ExtendedColors(AetherSuccess, AetherWarning, AetherError),
+                LocalLiquidGlass provides LiquidGlassConfig(liquidGlass, glassStyle, accent),
+                androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(baseDensity.density, fontScale.coerceIn(0.8f, 1.4f)),
                 content = content
             )
         }

@@ -4,12 +4,19 @@ import android.Manifest
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -39,6 +46,8 @@ import java.util.Locale
 @Composable
 fun SettingsScreen(vm: SettingsAdminViewModel, onNavigate: (String) -> Unit) {
     val themeMode by vm.themeMode.collectAsState()
+    val themeAccent by vm.themeAccent.collectAsState()
+    val themeFontScale by vm.themeFontScale.collectAsState()
     val ns by vm.notifSettings.collectAsState()
     val role by vm.role.collectAsState()
     val hasPin by vm.hasPin.collectAsState()
@@ -62,12 +71,46 @@ fun SettingsScreen(vm: SettingsAdminViewModel, onNavigate: (String) -> Unit) {
 
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
-            SettingsCard("Appearance") {
-                Text("Active theme mode: $themeMode", style = MaterialTheme.typography.bodySmall)
+            SettingsCard("Theme Studio & Appearance") {
+                Text("Active theme mode: $themeMode • Accent #$themeAccent", style = MaterialTheme.typography.bodySmall)
                 FlowRowCompact {
                     PrimaryButton(action(BC.settingsThemeDark) { vm.setTheme("DARK") })
                     SecondaryButton(action(BC.settingsThemeLight) { vm.setTheme("LIGHT") })
                     SecondaryButton(action(ButtonCatalog.themeSystem) { vm.setTheme("SYSTEM") })
+                }
+                Spacer(Modifier.height(8.dp))
+                Text("Accent Color Presets", style = MaterialTheme.typography.titleSmall)
+                Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    listOf("19C6B3" to "Teal", "5599FF" to "Blue", "A67BFF" to "Purple", "38C98B" to "Emerald", "F06292" to "Rose", "F2A65A" to "Amber").forEach { (hex, name) ->
+                        Box(
+                            modifier = Modifier.weight(1f).height(38.dp).clip(RoundedCornerShape(10.dp))
+                                .background(androidx.compose.ui.graphics.Color(0xFF000000L or hex.toLong(16)))
+                                .clickable { vm.setThemeAccent(hex) }
+                                .testTag("theme_swatch_$hex"),
+                            contentAlignment = Alignment.Center
+                        ) { Text(name.take(3), color = Color.Black.copy(alpha = 0.75f), style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold) }
+                    }
+                }
+                var customHex by remember(themeAccent) { mutableStateOf(themeAccent) }
+                InputField(customHex, { customHex = it }, "Custom accent hex (RRGGBB)")
+                Spacer(Modifier.height(6.dp))
+                PrimaryButton(action(BC.settingsThemeLight.copy(id = "btn_theme_apply_accent")) { vm.setThemeAccent(customHex) }, textOverride = "Apply Accent Color")
+                Spacer(Modifier.height(8.dp))
+                Text("Font scale: ${String.format(java.util.Locale.US, "%.2f", themeFontScale)}x", style = MaterialTheme.typography.titleSmall)
+                Slider(
+                    value = themeFontScale, onValueChange = { vm.setThemeFontScale(it) },
+                    valueRange = 0.85f..1.3f, steps = 8,
+                    modifier = Modifier.testTag("slider_theme_font_scale")
+                )
+                val liquidGlass by vm.liquidGlassEnabled.collectAsState()
+                val glassStyle by vm.glassStyle.collectAsState()
+                ToggleSwitch("Liquid Glass Material & Spring Physics", liquidGlass, { vm.setLiquidGlass(it) }, subtitle = "Refraction, spectral dispersion, specular rims and moerat press-stretch springs")
+                if (liquidGlass) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) {
+                        listOf("CYBER" to "Cyber Glass", "CLEAR" to "Clear", "FROSTED" to "Frosted").forEach { (k, label) ->
+                            FilterChip(selected = glassStyle == k, onClick = { vm.setGlassStyle(k) }, label = { Text(label) }, modifier = Modifier.testTag("glass_style_$k"))
+                        }
+                    }
                 }
             }
         }
@@ -119,6 +162,11 @@ fun SettingsScreen(vm: SettingsAdminViewModel, onNavigate: (String) -> Unit) {
 
         item {
             SettingsCard("Background Scheduling, Storage & Audit Export") {
+                FlowRowCompact {
+                    SecondaryButton(action(BC.modelOpenStorage.copy(id = "btn_settings_open_storage_files")) { StorageActions.openDeviceFolderPicker(context) }, textOverride = "Open Storage Folder")
+                    SecondaryButton(action(BC.modelOpenStorage.copy(id = "btn_settings_open_storage_sys")) { StorageActions.openSystemStorageSettings(context) }, textOverride = "Storage Settings")
+                    SecondaryButton(action(BC.cacheClear) { vm.clearEngineCache() }, textOverride = "Clear Engine Cache")
+                }
                 Text("WorkManager jobs: queue drain (15m), website monitor (15m), subscription refresh (hourly, honoring per-sub intervals), expired-memory cleanup (daily), boot recovery.", style = MaterialTheme.typography.bodySmall)
                 PrimaryButton(action(BC.settingsScheduleWorkers) { Scheduler.scheduleAll(context); vm.measureStorage() })
             }
@@ -245,6 +293,8 @@ fun AdminPanelScreen(vm: SettingsAdminViewModel, onNavigate: (String) -> Unit) {
                             Text(storageText, style = MaterialTheme.typography.bodySmall)
                             FlowRowCompact {
                                 SecondaryButton(action(BC.adminExportDbInfo) { vm.measureStorage() })
+                                SecondaryButton(action(BC.modelOpenStorage.copy(id = "btn_admin_open_storage_files")) { StorageActions.openDeviceFolderPicker(context) }, textOverride = "Open Storage Folder")
+                                SecondaryButton(action(BC.cacheClear.copy(id = "btn_admin_clear_cache")) { vm.clearEngineCache() }, textOverride = "Clear Engine Cache")
                                 DangerButton(action(BC.adminPruneQueue) { vm.pruneOldQueue() })
                             }
                         }
@@ -353,7 +403,9 @@ fun DeveloperModeScreen(vm: SettingsAdminViewModel, onNavigate: (String) -> Unit
                         """.trimIndent()
                         val f = File(context.cacheDir, "aether_monitor_test.html")
                         f.writeText(html)
-                        ToastBusShow("Saved local test HTML to ${f.absolutePath}. Open Monitor → Integrated Browser and load file://${f.absolutePath}")
+                        val target = "file://${f.absolutePath}"
+                        com.aether.controlcenter.ui.screens.MonitorLaunchBus.pendingUrl.value = target
+                        ToastBusShow("Test page loaded in LLM WebMonitor. Tap Select Area on a price to monitor it.")
                         onNavigate(NavDest.Monitor.route)
                     })
                 }

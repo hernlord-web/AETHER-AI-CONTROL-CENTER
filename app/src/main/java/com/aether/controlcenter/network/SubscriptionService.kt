@@ -27,9 +27,15 @@ data class RefreshOutcome(val subscriptionId: String, val serverCount: Int, val 
 class SubscriptionService(
     private val context: Context,
     private val db: AetherDatabase,
-    private val zeroTrust: ZeroTrust
+    private val zeroTrust: ZeroTrust,
+    private val proxyProvider: () -> java.net.Proxy? = { null }
 ) {
-    private val client = HttpClients.defaultClient()
+    private val clients = java.util.concurrent.ConcurrentHashMap<String, okhttp3.OkHttpClient>()
+    private fun client(): okhttp3.OkHttpClient {
+        val p = proxyProvider()
+        val key = p?.address()?.toString() ?: "direct"
+        return clients.getOrPut(key) { HttpClients.proxiedClient(p, 20, 30) }
+    }
 
     suspend fun addSubscription(name: String, url: String, autoUpdate: Boolean = true, intervalHours: Int = 24): Result<Pair<SubscriptionEntity, RefreshOutcome>> = runCatching {
         zeroTrust.authorize(Permission.MANAGE_NETWORK, "add subscription")
@@ -104,7 +110,7 @@ class SubscriptionService(
                     .header("User-Agent", "AetherControlCenter/1.0 (Xray subscription client)")
                     .header("Accept", "text/plain, text/html, */*")
                     .build()
-                val resp = client.newBuilder()
+                val resp = client().newBuilder()
                     .connectTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
                     .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
                     .build().newCall(req).awaitResponse()

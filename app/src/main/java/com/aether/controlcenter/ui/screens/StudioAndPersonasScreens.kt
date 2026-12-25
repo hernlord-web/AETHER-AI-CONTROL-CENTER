@@ -20,7 +20,7 @@ import com.aether.controlcenter.ui.vm.StudioViewModel
 import java.util.UUID
 
 @Composable
-fun AiStudioScreen(vm: StudioViewModel, onOpenModels: () -> Unit) {
+fun AiStudioScreen(vm: StudioViewModel, onOpenModels: () -> Unit, onOpenApiProviders: () -> Unit = {}) {
     val models by vm.models.collectAsState()
     val engine by vm.engine.collectAsState()
     val personas by vm.personas.collectAsState()
@@ -28,12 +28,27 @@ fun AiStudioScreen(vm: StudioViewModel, onOpenModels: () -> Unit) {
     val statusText by vm.statusText.collectAsState()
     val running by vm.running.collectAsState()
     val queueRt by vm.queueRuntime.collectAsState()
+    val llmSettings by vm.llmSettings.collectAsState()
+    val apiProfiles by vm.apiProfiles.collectAsState()
 
     var prompt by remember { mutableStateOf("") }
     var systemPrompt by remember { mutableStateOf("") }
     var selectedPersonaId by remember { mutableStateOf<String?>(null) }
 
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item {
+            DashboardCard(title = "LLM Backend & Web Search") {
+                ChoiceChips(
+                    options = listOf("AUTO" to "AUTO", "GGUF" to "Local GGUF", "API" to "Free/Custom API"),
+                    selected = llmSettings.backendMode, onSelect = { vm.setBackendMode(it) }
+                )
+                ToggleSwitch("Web search grounding (LLM searches the web first)", llmSettings.webSearchEnabled, { vm.setWebSearch(it) }, subtitle = "Prefix any prompt with /search to force a search")
+                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                    Text("API profiles saved: ${apiProfiles.size}", style = MaterialTheme.typography.bodySmall)
+                    SecondaryButton(action(BC.studioOpenModels.copy(id = "btn_studio_open_api")) { onOpenApiProviders() }, textOverride = "API Providers")
+                }
+            }
+        }
         item {
             DashboardCard(title = "Local GGUF Engine", headerTrailing = { StatusBadge(engine.status.name, statusColor(engine.status.name)) }) {
                 if (!engine.isModelLoaded) {
@@ -62,7 +77,7 @@ fun AiStudioScreen(vm: StudioViewModel, onOpenModels: () -> Unit) {
                 InputField(systemPrompt, { systemPrompt = it }, "System prompt (persona, behavior rules)", singleLine = false, minLines = 2, maxLines = 5)
                 InputField(prompt, { prompt = it }, "User prompt / message", singleLine = false, minLines = 4, maxLines = 12)
                 FlowRowCompact {
-                    PrimaryButton(action(BC.studioRun, enabled = !running && engine.isModelLoaded, loading = running) { vm.runPrompt(prompt, systemPrompt, selectedPersonaId) })
+                    PrimaryButton(action(BC.studioRun, enabled = !running, loading = running) { vm.runPrompt(prompt, systemPrompt, selectedPersonaId) })
                     SecondaryButton(action(BC.studioCancel, enabled = running) { vm.cancel() })
                     SecondaryButton(action(BC.studioClear) { vm.clear() })
                 }

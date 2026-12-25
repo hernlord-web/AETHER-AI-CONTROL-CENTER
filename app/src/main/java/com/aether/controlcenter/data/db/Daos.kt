@@ -166,3 +166,70 @@ interface QueueDao {
 }
 
 data class StatusCount(val status: String, val count: Int)
+
+@Dao
+interface ReferenceSourceDao {
+    @Query("SELECT * FROM reference_sources ORDER BY createdAt DESC")
+    fun observeAll(): Flow<List<ReferenceSourceEntity>>
+
+    @Query("SELECT * FROM reference_sources ORDER BY createdAt DESC")
+    suspend fun listAll(): List<ReferenceSourceEntity>
+
+    @Query("SELECT * FROM reference_sources WHERE enabled = 1")
+    suspend fun listEnabled(): List<ReferenceSourceEntity>
+
+    @Query("SELECT * FROM reference_sources WHERE id = :id")
+    suspend fun getById(id: String): ReferenceSourceEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(source: ReferenceSourceEntity)
+
+    @Delete
+    suspend fun delete(source: ReferenceSourceEntity)
+}
+
+@Dao
+interface ProactiveRuleDao {
+    @Query("SELECT * FROM proactive_rules ORDER BY createdAt DESC")
+    fun observeAll(): Flow<List<ProactiveRuleEntity>>
+
+    @Query("SELECT * FROM proactive_rules ORDER BY createdAt DESC")
+    suspend fun listAll(): List<ProactiveRuleEntity>
+
+    @Query("SELECT * FROM proactive_rules WHERE enabled = 1 AND nextRunAt <= :now")
+    suspend fun dueRules(now: Long): List<ProactiveRuleEntity>
+
+    @Query("SELECT * FROM proactive_rules WHERE id = :id")
+    suspend fun getById(id: String): ProactiveRuleEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(rule: ProactiveRuleEntity)
+
+    @Delete
+    suspend fun delete(rule: ProactiveRuleEntity)
+}
+
+
+@Dao
+interface ApiProfileDao {
+    @Query("SELECT * FROM api_profiles ORDER BY createdAt DESC")
+    fun observeAll(): Flow<List<ApiProfileEntity>>
+
+    @Query("SELECT * FROM api_profiles ORDER BY createdAt DESC")
+    suspend fun listAll(): List<ApiProfileEntity>
+
+    @Query("SELECT * FROM api_profiles WHERE isActive = 1 LIMIT 1")
+    suspend fun active(): ApiProfileEntity?
+
+    @Query("SELECT * FROM api_profiles WHERE id = :id")
+    suspend fun getById(id: String): ApiProfileEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(profile: ApiProfileEntity)
+
+    @Query("UPDATE api_profiles SET isActive = (id = :id)")
+    suspend fun setActiveOnly(id: String)
+
+    @Delete
+    suspend fun delete(profile: ApiProfileEntity)
+}

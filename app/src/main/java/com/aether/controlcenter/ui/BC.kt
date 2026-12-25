@@ -9,7 +9,8 @@ object BC {
     val KNOWN_SERVICES = setOf(
         NAV, "AIModelEngine", "ModelManagerService", "BotManager", "PersonaService", "QueueEngine",
         "WebMonitorService", "NetworkManagerService", "SubscriptionService", "KnowledgeEngine",
-        "LinkIntelligence", "NotificationCenter", "ZeroTrust", "WorkManager"
+        "LinkIntelligence", "NotificationCenter", "ZeroTrust", "WorkManager", "MultiEngineManager", "LlmCompletionService", "TerminalEngine",
+        "ProxyEngine", "IpIntelEngine", "SubscriptionHunterEngine", "ActiveDiscoveryEngine", "CacheEngine"
     )
 
     private fun c(
@@ -20,6 +21,7 @@ object BC {
 
     // Shell / navigation
     val navDrawer = c("btn_nav_drawer", "Shell", "*", "Open Navigation Drawer", Icons.Default.Menu, NAV)
+    val navAether = c("btn_nav_vpn_front", "BottomNavigation", "vpn_front", "VPN", Icons.Default.Shield, NAV)
     val navDashboard = c("btn_nav_dashboard", "BottomNavigation", "dashboard", "Dashboard", Icons.Default.Dashboard, NAV)
     val navAi = c("btn_nav_ai_studio", "BottomNavigation", "ai_studio", "AI Studio", Icons.Default.Psychology, NAV)
     val navBots = c("btn_nav_bots", "BottomNavigation", "bots", "Bots", Icons.Default.SmartToy, NAV)
@@ -195,4 +197,58 @@ object BC {
     val netSaveZeroTrust = c("btn_net_save_mtls", "Network Manager", "network", "Save Zero Trust mTLS", Icons.Default.Save, "NetworkManagerService", "MANAGE_NETWORK")
     val netExportServersJson = c("btn_net_export_all_servers", "Network Manager", "network", "Export All Servers JSON", Icons.Default.Share, "SubscriptionService")
     val kbAdminSaveNote = c("btn_admin_save_knowledge_note", "Admin Panel", "admin", "Save to Admin Knowledge", Icons.Default.AdminPanelSettings, "KnowledgeEngine", "READ_ADMIN_KNOWLEDGE")
+
+    val engConnectProxy = c("btn_eng_connect_proxy", "Aether Engine", "aether_engine", "Start Proxy Only", Icons.Default.Router, "MultiEngineManager")
+    val engConnectVpn = c("btn_eng_connect_vpn", "Aether Engine", "aether_engine", "Connect System VPN", Icons.Default.VpnKey, "MultiEngineManager")
+    val engStop = c("btn_eng_stop", "Aether Engine", "aether_engine", "Stop Engine", Icons.Default.Stop, "MultiEngineManager")
+    val engRouteAppTraffic = c("btn_eng_route_apps", "Aether Engine", "aether_engine", "Route App Traffic via Engine", Icons.Default.AltRoute, "NetworkManagerService")
+    val engRefreshLogs = c("btn_eng_refresh_logs", "Aether Engine", "aether_engine", "Refresh Logs", Icons.Default.Refresh, "MultiEngineManager")
+
+    val refAddSource = c("btn_ref_add_source", "References & Proactive", "references", "Add Reference Source", Icons.Default.Add, "BotManager")
+    val refSyncNow = c("btn_ref_sync_now", "References & Proactive", "references", "Sync Source Now", Icons.Default.Sync, "BotManager")
+    val refDeleteSource = c("btn_ref_del_source", "References & Proactive", "references", "Delete Reference Source", Icons.Default.Delete, "BotManager")
+    val proSaveRule = c("btn_pro_save_rule", "References & Proactive", "references", "Save Proactive Rule", Icons.Default.Save, "BotManager")
+    val proRunNow = c("btn_pro_run_now", "References & Proactive", "references", "Run Proactive Rule Now", Icons.Default.PlayArrow, "BotManager")
+    val proDeleteRule = c("btn_pro_del_rule", "References & Proactive", "references", "Delete Proactive Rule", Icons.Default.Delete, "BotManager")
+
+    val apiAddProfile = c("btn_api_add_profile", "API Providers", "api_providers", "Add API Provider", Icons.Default.Add, "LlmCompletionService")
+    val apiSaveProfile = c("btn_api_save_profile", "API Providers", "api_providers", "Save API Profile", Icons.Default.Save, "LlmCompletionService")
+    val apiTestProfile = c("btn_api_test_profile", "API Providers", "api_providers", "Test API Profile", Icons.Default.NetworkCheck, "LlmCompletionService")
+    val apiDeleteProfile = c("btn_api_del_profile", "API Providers", "api_providers", "Delete API Profile", Icons.Default.Delete, "LlmCompletionService")
+    val apiActivateProfile = c("btn_api_active_profile", "API Providers", "api_providers", "Set Active API", Icons.Default.CheckCircle, "LlmCompletionService")
+
+    val termRun = c("btn_term_run", "Terminal", "terminal", "Run Command", Icons.Default.PlayArrow, "TerminalEngine")
+    val termCancel = c("btn_term_cancel", "Terminal", "terminal", "Stop Command", Icons.Default.Stop, "TerminalEngine")
+    val termClear = c("btn_term_clear", "Terminal", "terminal", "Clear Terminal", Icons.Default.ClearAll, "TerminalEngine")
+    val termAiWrite = c("btn_term_ai_write", "Terminal", "terminal", "AI Write Command", Icons.Default.AutoAwesome, "LlmCompletionService")
+    val wsNewFolder = c("btn_ws_new_folder", "Workspace", "workspace", "New Folder", Icons.Default.CreateNewFolder, "TerminalEngine")
+    val wsNewFile = c("btn_ws_new_file", "Workspace", "workspace", "New File", Icons.Default.NoteAdd, "TerminalEngine")
+    val wsSaveFile = c("btn_ws_save_file", "Workspace", "workspace", "Save File", Icons.Default.Save, "TerminalEngine")
+    val wsDeleteFile = c("btn_ws_delete_file", "Workspace", "workspace", "Delete File", Icons.Default.Delete, "TerminalEngine")
+    val wsShareFile = c("btn_ws_share_file", "Workspace", "workspace", "Share File", Icons.Default.Share, "TerminalEngine")
+    val wsUp = c("btn_ws_up", "Workspace", "workspace", "Up Folder", Icons.Default.ArrowUpward, "TerminalEngine")
+
+    // ---------------- v1.0.4 VPN Front, Proxy Engine, Active Discovery & Runtimes ----------------
+    val vpnFrontCheckIp = ButtonContract("btn_vpn_front_check_ip", "VPN Front", "vpn_front", "Check Exit IP & Country", androidx.compose.material.icons.Icons.Default.Public, "Query current exit IP, country and ISP via active route", "IpIntelEngine", "force=true", "IP/country shown and globe marker updated")
+    val vpnFrontCenterGlobe = ButtonContract("btn_vpn_center_globe", "VPN Front", "vpn_front", "Center Country on Globe", androidx.compose.material.icons.Icons.Default.MyLocation, "Rotate globe to current exit country", "IpIntelEngine", "lat/lon", "Globe centers on country coordinates")
+    val vpnFrontConnectVpn = ButtonContract("btn_vpn_front_connect_vpn", "VPN Front", "vpn_front", "Connect System VPN", androidx.compose.material.icons.Icons.Default.VpnKey, "Start engine and route whole device TUN through it", "MultiEngineManager", "engine, options", "Engine SOCKS verified then TUN established")
+    val vpnFrontConnectProxy = ButtonContract("btn_vpn_front_connect_proxy", "VPN Front", "vpn_front", "Start Proxy Only", androidx.compose.material.icons.Icons.Default.Router, "Start local SOCKS5 engine without system TUN", "MultiEngineManager", "engine, options", "Local SOCKS5 verified via HTTPS")
+    val vpnFrontStop = ButtonContract("btn_vpn_front_stop", "VPN Front", "vpn_front", "Stop VPN / Engine", androidx.compose.material.icons.Icons.Default.Stop, "Stop engine and system VPN", "MultiEngineManager", "engine", "Engine and TUN stopped")
+    val proxyInsideSave = ButtonContract("btn_proxy_inside_save", "VPN Front", "vpn_front", "Apply Inside Proxy", androidx.compose.material.icons.Icons.Default.Cable, "Parse, save and verify SOCKS5/HTTP/Telegram proxy", "ProxyEngine", "proxy string", "Proxy tested via HTTPS and applied to app HTTP")
+    val proxyInsideVerify = ButtonContract("btn_proxy_inside_verify", "VPN Front", "vpn_front", "Verify Proxy Route", androidx.compose.material.icons.Icons.Default.NetworkCheck, "Run HTTPS trace through current proxy route", "ProxyEngine", "mode", "Latency, exit IP and country returned")
+    val proxyOpenTelegram = ButtonContract("btn_proxy_open_telegram", "VPN Front", "vpn_front", "Open Inside Telegram", androidx.compose.material.icons.Icons.Default.Send, "Open tg://proxy or tg://socks deep link in Telegram app", "ProxyEngine", "tg:// or t.me link", "Telegram app opens proxy confirmation dialog")
+    val proxyTotalToggle = ButtonContract("btn_proxy_total_toggle", "VPN Front", "vpn_front", "App Total Proxy", androidx.compose.material.icons.Icons.Default.ShieldMoon, "Route all app OkHttp + WebView browser through proxy", "ProxyEngine", "enabled", "Local HTTP bridge + WebView ProxyOverride applied")
+    val huntGrantPerms = ButtonContract("btn_hunt_grant_perms", "Active AI Discovery", "active_search", "Grant Active Search Permissions", androidx.compose.material.icons.Icons.Default.VerifiedUser, "Authorize LLM web search, network tests and optional auto-import", "ActiveDiscoveryEngine", "web, test, autoImport", "Permissions stored and Active Search unlocked")
+    val huntRevokePerms = ButtonContract("btn_hunt_revoke_perms", "Active AI Discovery", "active_search", "Revoke Permissions", androidx.compose.material.icons.Icons.Default.GppBad, "Revoke Active Search permissions and stop running search", "ActiveDiscoveryEngine", "none", "Permissions cleared")
+    val huntStartFreeApi = ButtonContract("btn_hunt_start_free_api", "Active AI Discovery", "active_search", "Hunt Free AI APIs (LLM)", androidx.compose.material.icons.Icons.Default.AutoAwesome, "LLM plans queries and finds/tests free OpenAI-compatible APIs", "ActiveDiscoveryEngine", "FREE_AI_API", "Verified free API endpoints listed")
+    val huntStartSub = ButtonContract("btn_hunt_start_sub", "Active AI Discovery", "active_search", "Hunt V2Ray Subscriptions", androidx.compose.material.icons.Icons.Default.TravelExplore, "LLM + web search for V2Ray subscriptions and verify nodes", "SubscriptionHunterEngine", "V2RAY_SUB", "Verified subscription feeds and reachable nodes listed")
+    val huntCancel = ButtonContract("btn_hunt_cancel", "Active AI Discovery", "active_search", "Stop Search", androidx.compose.material.icons.Icons.Default.Stop, "Cancel active discovery run", "ActiveDiscoveryEngine", "job.cancel()", "Search stops immediately")
+    val huntSaveApi = ButtonContract("btn_hunt_save_api", "Active AI Discovery", "active_search", "Save Free API Profile", androidx.compose.material.icons.Icons.Default.Save, "Save a verified free API endpoint into API Providers", "LlmCompletionService", "FoundFreeApi", "Profile persisted and optionally activated")
+    val huntImportFeed = ButtonContract("btn_hunt_import_feed", "Active AI Discovery", "active_search", "Import Subscription", androidx.compose.material.icons.Icons.Default.Subscriptions, "Import a verified subscription URL into Subscription Management", "SubscriptionService", "name, url", "Subscription added and refreshed into nodes")
+    val huntImportNodes = ButtonContract("btn_hunt_import_nodes", "Active AI Discovery", "active_search", "Import Reachable Links", androidx.compose.material.icons.Icons.Default.Download, "Import verified share links into server list", "SubscriptionService", "links text", "Nodes imported into network DB")
+    val cacheClear = ButtonContract("btn_cache_clear", "Settings", "settings", "Clear Engine Cache", androidx.compose.material.icons.Icons.Default.CleaningServices, "Clear cached web search, subscriptions, API probes and IP intel", "CacheEngine", "clearAll()", "Cache cleared and memory freed")
+    val modelStartEngine = ButtonContract("btn_model_start_engine", "Model Library", "models", "Start llama.cpp Engine", androidx.compose.material.icons.Icons.Default.Memory, "Initialize native llama.cpp runtime immediately", "ModelManagerService", "initEngine()", "Native llama.cpp backend ready and system info shown")
+    val modelStopEngine = ButtonContract("btn_model_stop_engine", "Model Library", "models", "Stop llama.cpp Engine", androidx.compose.material.icons.Icons.Default.PowerSettingsNew, "Unload model and free llama.cpp context memory", "ModelManagerService", "unload()", "Model unloaded and RAM released")
+    val modelOpenStorage = ButtonContract("btn_model_open_storage", "Model Library", "models", "Open Storage Folder", androidx.compose.material.icons.Icons.Default.FolderOpen, "Open Android system Files app to Download/models folders", "ModelManagerService", "ACTION_OPEN_DOCUMENT_TREE", "System Files picker opens at storage folder")
+    val modelAllFilesPerm = ButtonContract("btn_model_all_files_perm", "Model Library", "models", "All Files Access (Path Import)", androidx.compose.material.icons.Icons.Default.FolderSpecial, "Open Android All Files Access settings for direct /sdcard path import", "ModelManagerService", "ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION", "User can grant storage access for path-based import")
 }

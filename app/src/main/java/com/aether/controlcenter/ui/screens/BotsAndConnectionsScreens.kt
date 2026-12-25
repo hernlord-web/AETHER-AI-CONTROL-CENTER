@@ -110,11 +110,13 @@ fun BotManagerScreen(vm: BotViewModel) {
         var blockedUsers by remember { mutableStateOf(eb?.blockedUsers ?: "") }
         var notifs by remember { mutableStateOf(eb?.notificationsEnabled ?: true) }
         var oauthCodeInput by remember { mutableStateOf("") }
+        var apiBaseUrl by remember { mutableStateOf(eb?.apiBaseUrl ?: "") }
+        var pollInterval by remember { mutableStateOf((eb?.pollIntervalMinutes ?: 3).toString()) }
 
         AlertDialog(onDismissRequest = { activeDialog = null }, title = { Text(if (eb == null) "Configure Bot" else "Edit ${eb.name}") }, text = {
             LazyColumn(Modifier.heightIn(max = 540.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (eb == null) {
-                    item { ChoiceChips(listOf("TELEGRAM" to "Telegram", "DISCORD" to "Discord", "YOUTUBE" to "YouTube"), platform, { platform = it }) }
+                    item { ChoiceChips(listOf("TELEGRAM" to "Telegram", "DISCORD" to "Discord", "YOUTUBE" to "YouTube", "TWITTER" to "X / Twitter"), platform, { platform = it }) }
                 }
                 item { InputField(name, { name = it }, "Display name") }
                 if (platform != "YOUTUBE") {
@@ -151,6 +153,8 @@ fun BotManagerScreen(vm: BotViewModel) {
                 item { ToggleSwitch("Auto-reply to incoming messages", autoReply, { autoReply = it }) }
                 item { ToggleSwitch("Require manual approval before publishing", requireApproval, { requireApproval = it }) }
                 item { ToggleSwitch("Notify me on incoming messages", notifs, { notifs = it }) }
+                item { InputField(apiBaseUrl, { apiBaseUrl = it }, if (platform == "TELEGRAM") "Custom Bot API base URL (optional proxy)" else "Custom API base URL override (optional)") }
+                item { InputField(pollInterval, { pollInterval = it.filter { c -> c.isDigit() } }, "Poll interval minutes (YouTube / X mentions)") }
             }
         }, confirmButton = {
             PrimaryButton(action(BC.botSave, enabled = name.isNotBlank() || (platform == "YOUTUBE" && secret.isNotBlank() || eb != null)) {
@@ -161,7 +165,8 @@ fun BotManagerScreen(vm: BotViewModel) {
                         secret = secret, clientId = clientId.ifBlank { eb?.clientId }, defaultTargetId = targetId.ifBlank { null },
                         guildId = guildId.ifBlank { null }, personaId = personaId.ifBlank { null },
                         autoReply = autoReply, requireApproval = requireApproval, allowedChats = allowedChats,
-                        blockedUsers = blockedUsers, notificationsEnabled = notifs
+                        blockedUsers = blockedUsers, notificationsEnabled = notifs,
+                        apiBaseUrl = apiBaseUrl.trim(), pollIntervalMinutes = (pollInterval.toIntOrNull() ?: 3).coerceIn(1, 1440)
                     )
                 ) { activeDialog = null }
             })

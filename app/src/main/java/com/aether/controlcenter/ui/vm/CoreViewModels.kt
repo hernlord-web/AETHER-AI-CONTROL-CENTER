@@ -63,6 +63,11 @@ class DashboardViewModel(graph: AppGraph, private val app: Application) : BaseVm
         }
     }
 
+    fun startLlamaEngine() = runBusy("llama_init") {
+        graph.modelManager.startLlamaEngine().onFailure { throw it }.getOrThrow()
+        show("llama.cpp native engine initialized and ready")
+    }
+
     fun loadModel(modelId: String? = null) = runBusy("model") {
         val id = modelId ?: models.value.firstOrNull()?.id
         if (id == null) { show("Import a GGUF model first in Model Library"); return@runBusy }
@@ -119,6 +124,16 @@ class ModelLibraryViewModel(graph: AppGraph) : BaseVm(graph) {
     private val _progress = MutableStateFlow<Float?>(null)
     val importProgress: StateFlow<Float?> = _progress
 
+    fun startLlamaEngine() {
+        viewModelScope.launch {
+            _busy.value = true
+            val r = graph.modelManager.startLlamaEngine()
+            r.onSuccess { info -> show("llama.cpp engine started: ${info.take(110)}") }
+                .onFailure { reportError("llama.cpp start failed", it) }
+            _busy.value = false
+        }
+    }
+
     fun importGguf(uri: Uri) {
         viewModelScope.launch {
             _busy.value = true; _progress.value = 0f
@@ -150,8 +165,12 @@ class ModelLibraryViewModel(graph: AppGraph) : BaseVm(graph) {
         viewModelScope.launch { presentResult(runCatching { graph.modelManager.delete(m) }, "Model deleted", "Delete failed") }
     }
 
-    fun saveConfig(m: ModelEntity, ctx: Int, threads: Int) {
-        viewModelScope.launch { presentResult(runCatching { graph.modelManager.updateRuntimeConfig(m, ctx, threads) }, "Context and thread limits saved", "Save failed") }
+    fun saveConfig(
+        m: ModelEntity, ctx: Int, threads: Int,
+        maxTokens: Int = m.maxTokens, temperature: Float = m.temperature,
+        topP: Float = m.topP, topK: Int = m.topK, repeatPenalty: Float = m.repeatPenalty
+    ) {
+        viewModelScope.launch { presentResult(runCatching { graph.modelManager.updateRuntimeConfig(m, ctx, threads, maxTokens, temperature, topP, topK, repeatPenalty) }, "Context, threads and sampling settings saved", "Save failed") }
     }
 }
 
@@ -162,6 +181,13 @@ class StudioViewModel(graph: AppGraph, private val app: Application) : BaseVm(gr
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val engine: StateFlow<EngineState> = graph.aiEngine.state
     val queueRuntime = graph.queueEngine.runtime
+    val llmSettings: StateFlow<com.aether.controlcenter.ai.LlmSettings> = graph.llmCompletion.settings
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), com.aether.controlcenter.ai.LlmSettings())
+    val apiProfiles: StateFlow<List<ApiProfileEntity>> = graph.db.apiProfileDao().observeAll()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    fun setBackendMode(mode: String) { viewModelScope.launch { graph.llmCompletion.updateSettings(backendMode = mode) } }
+    fun setWebSearch(enabled: Boolean) { viewModelScope.launch { graph.llmCompletion.updateSettings(webSearchEnabled = enabled) } }
 
     private val _output = MutableStateFlow("")
     val output: StateFlow<String> = _output
@@ -174,17 +200,18 @@ class StudioViewModel(graph: AppGraph, private val app: Application) : BaseVm(gr
 
     private var streamJob: Job? = null
 
-    fun runPrompt(prompt: String, systemPrompt: String, personaId: String?) {
+    fun runPrompt(prompt: String, systemPrompt: String, personaId: String?, webSearch: Boolean? = null) {
         if (prompt.isBlank()) { show("Enter a prompt first"); return }
         viewModelScope.launch {
             streamJob?.cancel()
             _output.value = ""
-            val r = graph.queueEngine.enqueueAiPrompt(prompt, systemPrompt, personaId, source = "AI_STUDIO")
+            val ws = webSearch ?: llmSettings.value.webSearchEnabled
+            val r = graph.queueEngine.enqueueAiPrompt(prompt, systemPrompt, personaId, source = "AI_STUDIO", webSearch = ws)
             r.onFailure { reportError("Could not enqueue task", it); return@launch }
             val id = r.getOrThrow()
             _activeTaskId.value = id
             _running.value = true
-            _statusText.value = "Queued in persistent sequential queue…"
+            _statusText.value = "Queued (backend=${llmSettings.value.backendMode}${if (ws) ", web-search" else ""})…"
             streamJob = viewModelScope.launch {
                 kotlinx.coroutines.coroutineScope {
                 val tokenJob = launch {

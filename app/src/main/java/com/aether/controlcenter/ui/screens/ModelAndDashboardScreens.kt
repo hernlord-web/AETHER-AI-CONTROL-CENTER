@@ -26,6 +26,7 @@ import java.util.Locale
 
 @Composable
 fun DashboardScreen(vm: DashboardViewModel, onNavigate: (String) -> Unit) {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
     val models by vm.models.collectAsState()
     val engine by vm.engine.collectAsState()
     val bots by vm.bots.collectAsState()
@@ -52,6 +53,8 @@ fun DashboardScreen(vm: DashboardViewModel, onNavigate: (String) -> Unit) {
                 FlowRowCompact {
                     PrimaryButton(action(BC.dashLoadModel, enabled = busy == null && models.isNotEmpty(), loading = busy == "model") { vm.loadModel() })
                     SecondaryButton(action(BC.dashUnloadModel, enabled = busy == null && engine.isModelLoaded) { vm.unloadModel() })
+                    SecondaryButton(action(BC.modelStartEngine, enabled = busy == null, loading = busy == "llama_init") { vm.startLlamaEngine() })
+                    SecondaryButton(action(BC.modelOpenStorage) { StorageActions.openDeviceFolderPicker(ctx) }, textOverride = "Open Storage")
                     PrimaryButton(action(BC.dashStartAuto, enabled = busy == null && bots.isNotEmpty()) { vm.startAutomation() })
                     SecondaryButton(action(BC.dashPauseAuto, enabled = busy == null && (autoRt.runningLoops > 0 || bots.any { it.active })) { vm.pauseAutomation() })
                     SecondaryButton(action(BC.dashAddBot) { activeDialog = "bot" })
@@ -72,6 +75,7 @@ fun DashboardScreen(vm: DashboardViewModel, onNavigate: (String) -> Unit) {
                 if (engine.tokensGenerated > 0 && engine.generationElapsedMs > 0) {
                     KeyVal("Last generation speed", String.format(Locale.US, "%.1f tok/s (%d tokens in %.1fs)", engine.tokensGenerated / (engine.generationElapsedMs / 1000f), engine.tokensGenerated, engine.generationElapsedMs / 1000f))
                 }
+                Text("Runtime: ${engine.systemInfo} • State: ${engine.status.name}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 engine.lastError?.let { ErrorState(it) }
                 SecondaryButton(action(com.aether.controlcenter.ui.ButtonCatalog.modelStudioOpenContract) { onNavigate(NavDest.AiStudio.route) }, textOverride = "Open AI Studio")
             }
@@ -155,6 +159,7 @@ fun DashboardScreen(vm: DashboardViewModel, onNavigate: (String) -> Unit) {
 
 @Composable
 fun ModelLibraryScreen(vm: ModelLibraryViewModel, onOpenStudio: () -> Unit) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     val models by vm.models.collectAsState()
     val engine by vm.engine.collectAsState()
     val busy by vm.busy.collectAsState()
@@ -174,13 +179,18 @@ fun ModelLibraryScreen(vm: ModelLibraryViewModel, onOpenStudio: () -> Unit) {
                 FlowRowCompact {
                     PrimaryButton(action(BC.modelImport, loading = busy) { picker.launch(arrayOf("*/*")) })
                     SecondaryButton(action(BC.modelImportPath, enabled = !busy) { pathDialog = true })
-                    SecondaryButton(action(BC.modelUnload, enabled = engine.isModelLoaded && !busy) { vm.unload() })
+                    SecondaryButton(action(BC.modelStartEngine, enabled = !busy, loading = busy) { vm.startLlamaEngine() }, textOverride = "Start llama.cpp Engine")
+                    SecondaryButton(action(BC.modelStopEngine, enabled = engine.isModelLoaded && !busy) { vm.unload() }, textOverride = "Stop llama.cpp Engine")
+                    SecondaryButton(action(BC.modelOpenStorage) { StorageActions.openDeviceFolderPicker(context, "Download") }, textOverride = "Open Storage Folder")
+                    SecondaryButton(action(BC.modelOpenStorage.copy(id = "btn_model_storage_settings")) { StorageActions.openSystemStorageSettings(context) }, textOverride = "System Storage Settings")
+                    SecondaryButton(action(BC.modelAllFilesPerm) { StorageActions.openAllFilesAccessSettings(context) }, textOverride = "All Files Access (Path)")
                     SecondaryButton(action(BC.modelUseInStudio) { onOpenStudio() })
                 }
                 if (progress != null) {
                     ProgressIndicator(progress)
                     Text("Copying & validating: ${(progress!! * 100).toInt()}%", style = MaterialTheme.typography.bodySmall)
                 }
+                Text("Runtime: ${engine.systemInfo} • State: ${engine.status.name}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 engine.lastError?.let { ErrorState(it) }
             }
         }
@@ -192,6 +202,7 @@ fun ModelLibraryScreen(vm: ModelLibraryViewModel, onOpenStudio: () -> Unit) {
                 KeyVal("Parameters / tensors", "${m.parameterLabel} • ${m.tensorCount} tensors")
                 KeyVal("Size", String.format(Locale.US, "%.1f MB", m.sizeBytes / 1048576f))
                 KeyVal("Context / threads", "${m.contextSize} tokens / ${m.threads} CPU threads")
+                KeyVal("Sampling", "maxTokens=${m.maxTokens}, temp=${m.temperature}, topP=${m.topP}, topK=${m.topK}, repPen=${m.repeatPenalty}")
                 if (m.lastError != null) ErrorState(m.lastError)
                 FlowRowCompact {
                     PrimaryButton(action(BC.modelLoad.forItem(m.id), enabled = !busy && !engine.isBusy) { vm.load(m.id) }, textOverride = "Load")
@@ -213,13 +224,29 @@ fun ModelLibraryScreen(vm: ModelLibraryViewModel, onOpenStudio: () -> Unit) {
     configModel?.let { m ->
         var ctx by remember(m.id) { mutableStateOf(m.contextSize.toString()) }
         var threads by remember(m.id) { mutableStateOf(m.threads.toString()) }
-        AlertDialog(onDismissRequest = { configModel = null }, title = { Text("Runtime Limits: ${m.displayName}") }, text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                InputField(ctx, { ctx = it.filter { c -> c.isDigit() } }, "Context window tokens (512–32768)")
-                InputField(threads, { threads = it.filter { c -> c.isDigit() } }, "CPU threads (1–16)")
-                Text("Low-RAM tip: keep context 2048–4096 and threads 4–6 on budget devices. GPU offload is not compiled in this CPU-only llama.cpp build.", style = MaterialTheme.typography.bodySmall)
+        var maxTok by remember(m.id) { mutableStateOf(m.maxTokens.toString()) }
+        var temp by remember(m.id) { mutableStateOf(m.temperature.toString()) }
+        var topP by remember(m.id) { mutableStateOf(m.topP.toString()) }
+        var topK by remember(m.id) { mutableStateOf(m.topK.toString()) }
+        var repPen by remember(m.id) { mutableStateOf(m.repeatPenalty.toString()) }
+        AlertDialog(onDismissRequest = { configModel = null }, title = { Text("Context & Sampling: ${m.displayName}") }, text = {
+            androidx.compose.foundation.lazy.LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                item { InputField(ctx, { ctx = it.filter { c -> c.isDigit() } }, "Context window tokens (512–32768)") }
+                item { InputField(threads, { threads = it.filter { c -> c.isDigit() } }, "CPU threads (1–16)") }
+                item { InputField(maxTok, { maxTok = it.filter { c -> c.isDigit() } }, "Max output tokens (16–8192)") }
+                item { InputField(temp, { temp = it }, "Temperature (0.0–2.0, e.g. 0.7)") }
+                item { InputField(topP, { topP = it }, "Top-P nucleus sampling (0.05–1.0, e.g. 0.95)") }
+                item { InputField(topK, { topK = it.filter { c -> c.isDigit() } }, "Top-K (1–200, e.g. 40)") }
+                item { InputField(repPen, { repPen = it }, "Repeat penalty (1.0–2.0, e.g. 1.1)") }
+                item { Text("Sampling settings apply natively via llama.cpp sampler chain. Low-RAM tip: context 2048–4096, threads 4–6.", style = MaterialTheme.typography.bodySmall) }
             }
-        }, confirmButton = { PrimaryButton(action(BC.modelSaveConfig) { vm.saveConfig(m, ctx.toIntOrNull() ?: 4096, threads.toIntOrNull() ?: 4); configModel = null }) },
+        }, confirmButton = { PrimaryButton(action(BC.modelSaveConfig) {
+            vm.saveConfig(
+                m, ctx.toIntOrNull() ?: 4096, threads.toIntOrNull() ?: 4,
+                maxTok.toIntOrNull() ?: 512, temp.toFloatOrNull() ?: 0.7f,
+                topP.toFloatOrNull() ?: 0.95f, topK.toIntOrNull() ?: 40, repPen.toFloatOrNull() ?: 1.1f
+            ); configModel = null
+        }) },
             dismissButton = { SecondaryButton(action(BC.dialogCancel) { configModel = null }) })
     }
 }

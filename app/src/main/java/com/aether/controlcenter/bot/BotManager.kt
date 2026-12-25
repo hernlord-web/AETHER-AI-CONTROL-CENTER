@@ -29,7 +29,9 @@ data class BotDraft(
     val requireApproval: Boolean = true,
     val allowedChats: String = "",
     val blockedUsers: String = "",
-    val notificationsEnabled: Boolean = true
+    val notificationsEnabled: Boolean = true,
+    val apiBaseUrl: String = "",
+    val pollIntervalMinutes: Int = 3
 )
 
 data class AutomationRuntimeState(
@@ -57,7 +59,7 @@ class BotManager(
     suspend fun saveBot(draft: BotDraft): Result<BotEntity> = runCatching {
         zeroTrust.authorize(Permission.MANAGE_BOTS, "save ${draft.platform} bot")
         require(draft.name.isNotBlank()) { "Bot name is required" }
-        require(draft.platform in listOf("TELEGRAM", "DISCORD", "YOUTUBE")) { "Unsupported bot platform" }
+        require(draft.platform in listOf("TELEGRAM", "DISCORD", "YOUTUBE", "TWITTER")) { "Unsupported bot platform" }
         val existing = draft.id?.let { db.botDao().getById(it) }
         val secretCipher: String = when {
             draft.platform == "YOUTUBE" -> {
@@ -71,6 +73,15 @@ class BotManager(
                     KeystoreCipher.encrypt(appJson.encodeToString(YouTubeCredentials.serializer(), creds))
                 } else if (existing != null) existing.secretCipher
                 else throw IllegalArgumentException("YouTube OAuth access token or authorization flow is required")
+            }
+            draft.platform == "TWITTER" -> {
+                if (draft.secret.isNotBlank()) {
+                    val raw = draft.secret.trim()
+                    val creds = if (raw.startsWith("{")) appJson.decodeFromString(TwitterCredentials.serializer(), raw)
+                        else TwitterCredentials(bearerToken = raw)
+                    KeystoreCipher.encrypt(appJson.encodeToString(TwitterCredentials.serializer(), creds))
+                } else if (existing != null) existing.secretCipher
+                else throw IllegalArgumentException("Twitter/X Bearer token or OAuth1 credentials JSON is required")
             }
             draft.secret.isNotBlank() -> KeystoreCipher.encrypt(draft.secret.trim())
             existing != null -> existing.secretCipher
@@ -95,6 +106,8 @@ class BotManager(
             lastError = existing?.lastError,
             lastUpdateId = existing?.lastUpdateId ?: 0L,
             lastSyncAt = existing?.lastSyncAt,
+            pollIntervalMinutes = draft.pollIntervalMinutes.coerceIn(1, 1440),
+            apiBaseUrl = draft.apiBaseUrl.trim(),
             createdAt = existing?.createdAt ?: System.currentTimeMillis()
         )
         db.botDao().upsert(bot)
@@ -136,6 +149,17 @@ class BotManager(
             "YOUTUBE" -> {
                 val channels = youtubeApi(bot).listMyChannels()
                 channels.joinToString(", ") { "${it.title} (${it.id})" }.ifBlank { "Authorized, no channels returned" }
+            }
+            "TWITTER" -> {
+                val tapi = twitterApiFor(bot)
+                val creds = twitterCredsFor(bot)
+                if (creds.hasOAuth1 || creds.oauth2AccessToken.isNotBlank()) {
+                    val me = tapi.getMe()
+                    "@${me.username} (id=${me.id}) — user context verified (posting & mentions enabled)"
+                } else {
+                    tapi.searchRecent("news", 10)
+                    "Bearer token verified for search/reads. Add OAuth 1.0a keys to enable posting."
+                }
             }
             else -> throw IllegalArgumentException("Unknown platform")
         }
@@ -197,6 +221,7 @@ class BotManager(
             "TELEGRAM" -> loops[bot.id] = scope.launch { runTelegramLoop(bot.id) }
             "DISCORD" -> loops[bot.id] = scope.launch { runDiscordLoop(bot.id) }
             "YOUTUBE" -> loops[bot.id] = scope.launch { runYouTubeLoop(bot.id) }
+            "TWITTER" -> loops[bot.id] = scope.launch { runTwitterLoop(bot.id) }
         }
     }
 
@@ -206,7 +231,7 @@ class BotManager(
             val bot = db.botDao().getById(botId) ?: break
             if (!bot.active) break
             try {
-                val api = TelegramApi(botSecretPlain(bot), proxyProvider())
+                val api = TelegramApi(botSecretPlain(bot), proxyProvider(), bot.apiBaseUrl.ifBlank { null })
                 db.botDao().updateRuntime(botId, true, "CONNECTED", null)
                 val updates = api.getUpdates(bot.lastUpdateId + 1, timeoutSec = 25)
                 for (u in updates) {
@@ -229,7 +254,28 @@ class BotManager(
     private fun botSecretPlainSafe(bot: BotEntity): String = runCatching { botSecretPlain(bot) }.getOrDefault("")
 
     private suspend fun handleTelegramUpdate(bot: BotEntity, u: TgUpdate) {
+        if (u.fromIsBot) return
         if (isBlockedOrDisallowed(bot, u.chatId, u.userId, u.username)) return
+        val rawText = u.text.trim()
+        val tgApi = TelegramApi(botSecretPlain(bot), proxyProvider(), bot.apiBaseUrl.ifBlank { null })
+        when {
+            rawText.startsWith("/start") -> {
+                runCatching { tgApi.sendMessage(u.chatId, "AETHER AI bot is online. Send me any message to chat with the LLM. Commands: /search <query>, /status, /id, /help") }
+                return
+            }
+            rawText.startsWith("/id") -> {
+                runCatching { tgApi.sendMessage(u.chatId, "Chat ID: ${u.chatId}\nYour user ID: ${u.userId}\nUse Chat ID (e.g. @channelname or -100...) as the target ID to post to your channel.") }
+                return
+            }
+            rawText.startsWith("/help") -> {
+                runCatching { tgApi.sendMessage(u.chatId, "Commands:\n/search <topic> — answer using live web search\n/status — show bot status\n/id — show chat and user IDs\nOr just write any question in any language.") }
+                return
+            }
+            rawText.startsWith("/status") -> {
+                runCatching { tgApi.sendMessage(u.chatId, "Bot '${bot.name}' is active. LLM engine ready; persona=${bot.personaId != null}. Reply mode: ${if (bot.requireApproval) "approval required" else "auto-send"}.") }
+                return
+            }
+        }
         val convoId = upsertConversation(bot, u.chatId, u.userId, u.chatTitle.ifBlank { u.chatId })
         db.botDao().insertMessage(
             MessageEntity(UUID.randomUUID().toString(), convoId, u.messageId.toString(), "USER", u.text, "TELEGRAM", "RECEIVED")
@@ -239,6 +285,12 @@ class BotManager(
             notifications.notify(NotifyCategories.BOTS, "Telegram: ${bot.name}", u.text.take(180), 0, "tg:${bot.id}:${u.updateId}", 6 * 3600_000)
         }
         if (bot.autoReply) {
+            var cleanPrompt = rawText
+            val me = runCatching { tgApi.getBotUsername() }.getOrDefault("")
+            if (me.isNotBlank()) cleanPrompt = cleanPrompt.replace("@$me", "", ignoreCase = true).trim()
+            val wantSearch = cleanPrompt.startsWith("/search", ignoreCase = true)
+            if (wantSearch) cleanPrompt = cleanPrompt.removePrefix("/search").trim()
+            if (cleanPrompt.isBlank()) cleanPrompt = rawText
             val prio = defaultPriorityForPlatform("TELEGRAM")
             onEnqueue(
                 QueueTaskEntity(
@@ -250,10 +302,10 @@ class BotManager(
                     conversationId = convoId,
                     personaId = bot.personaId,
                     targetExternalId = u.chatId,
-                    prompt = u.text,
+                    prompt = cleanPrompt,
                     priority = prio,
-                    requireApproval = bot.requireApproval,
-                    extraJson = buildJsonObject { put("externalMessageId", u.messageId.toString()) }.toString()
+                    requireApproval = if (u.isChannelPost) true else bot.requireApproval,
+                    extraJson = buildJsonObject { put("externalMessageId", u.messageId.toString()); if (wantSearch) put("webSearch", true); if (!u.isChannelPost) put("directUserLanguage", true) }.toString()
                 )
             )
         }
@@ -264,7 +316,7 @@ class BotManager(
         while (currentCoroutineContext().isActive) {
             val bot = db.botDao().getById(botId) ?: break
             if (!bot.active) break
-            val api = DiscordApi(botSecretPlain(bot), proxyProvider())
+            val api = DiscordApi(botSecretPlain(bot), proxyProvider(), bot.apiBaseUrl.ifBlank { null })
             val errorOrStop = runCatching {
                 val token = botSecretPlain(bot)
                 var fatal = false
@@ -309,7 +361,7 @@ class BotManager(
 
     private suspend fun handleDiscordMessage(botId: String, msg: DiscordIncomingMessage) {
         val bot = db.botDao().getById(botId) ?: return
-        if (!bot.active || msg.isBot || msg.authorId == botSecretPlainSafe(bot)) return
+        if (!bot.active || msg.isBot || msg.content.isBlank()) return
         if (isBlockedOrDisallowed(bot, msg.channelId, msg.authorId, msg.authorName)) return
         val convoId = upsertConversation(bot, msg.channelId, msg.authorId, msg.authorName)
         db.botDao().insertMessage(MessageEntity(UUID.randomUUID().toString(), convoId, msg.id, "USER", msg.content, "DISCORD", "RECEIVED"))
@@ -342,7 +394,58 @@ class BotManager(
                 .onFailure { e ->
                     db.botDao().updateRuntime(botId, true, "ERROR", e.message)
                 }
-            delay(5 * 60_000L)
+            val mins = (db.botDao().getById(botId)?.pollIntervalMinutes ?: 5).coerceIn(1, 120)
+            delay(mins * 60_000L)
+        }
+    }
+
+    private suspend fun runTwitterLoop(botId: String) {
+        while (currentCoroutineContext().isActive) {
+            val bot = db.botDao().getById(botId) ?: break
+            if (!bot.active) break
+            runCatching {
+                val api = twitterApiFor(bot)
+                val me = api.getMe()
+                val since = bot.lastUpdateId.takeIf { it > 0L }?.toString()
+                val mentions = api.listMentions(me.id, sinceId = since, maxResults = 20)
+                if (bot.lastUpdateId == 0L) {
+                    val maxId = mentions.mapNotNull { it.id.toLongOrNull() }.maxOrNull() ?: 0L
+                    if (maxId > 0L) db.botDao().updateSyncOffset(botId, maxId)
+                } else {
+                    var maxId = bot.lastUpdateId
+                    for (m in mentions.sortedBy { it.id.toLongOrNull() ?: 0L }) {
+                        val mid = m.id.toLongOrNull() ?: continue
+                        if (mid > maxId) maxId = mid
+                        db.botDao().updateSyncOffset(botId, mid)
+                        if (m.authorId == me.id) continue
+                        val convoId = upsertConversation(bot, m.id, m.authorId, "@${m.authorUsername.ifBlank { m.authorId }}")
+                        db.botDao().insertMessage(MessageEntity(UUID.randomUUID().toString(), convoId, m.id, "USER", m.text, "TWITTER", "RECEIVED"))
+                        _runtime.value = _runtime.value.copy(lastActivity = "X mention: @${m.authorUsername.take(20)}")
+                        if (bot.autoReply && !isBlockedOrDisallowed(bot, m.authorUsername.ifBlank { m.id }, m.authorId, m.authorUsername)) {
+                            onEnqueue(QueueTaskEntity(
+                                id = UUID.randomUUID().toString(),
+                                idempotencyKey = "tw-reply:${bot.id}:${m.id}",
+                                type = "TWITTER_REPLY",
+                                platform = "TWITTER",
+                                botId = bot.id,
+                                conversationId = convoId,
+                                personaId = bot.personaId,
+                                targetExternalId = m.id,
+                                prompt = m.text,
+                                systemPrompt = "You are replying to a mention on X (Twitter) from @${m.authorUsername}. Write a concise, natural reply tweet under 275 characters without hashtag spam.",
+                                priority = defaultPriorityForPlatform("TWITTER"),
+                                requireApproval = bot.requireApproval,
+                                extraJson = buildJsonObject { put("tweetId", m.id) }.toString()
+                            ))
+                        }
+                    }
+                    if (maxId != bot.lastUpdateId) db.botDao().updateSyncOffset(botId, maxId)
+                }
+                db.botDao().updateRuntime(botId, true, "CONNECTED", null)
+            }.onFailure { e ->
+                db.botDao().updateRuntime(botId, true, "DEGRADED", e.message)
+            }
+            delay(bot.pollIntervalMinutes.coerceIn(1, 120) * 60_000L)
         }
     }
 
@@ -434,7 +537,7 @@ class BotManager(
 
     suspend fun listDiscordChannels(botId: String, guildId: String? = null): Result<List<DiscordChannel>> = runCatching {
         val bot = db.botDao().getById(botId) ?: throw IllegalArgumentException("Bot not found")
-        val api = DiscordApi(botSecretPlain(bot), proxyProvider())
+        val api = DiscordApi(botSecretPlain(bot), proxyProvider(), bot.apiBaseUrl.ifBlank { null })
         val gid = guildId ?: bot.guildId ?: api.listGuilds().firstOrNull()?.id ?: throw IllegalArgumentException("Bot is not a member of any guild")
         api.listGuildChannels(gid)
     }
@@ -451,6 +554,7 @@ class BotManager(
         "TELEGRAM" -> 5
         "DISCORD" -> 10
         "YOUTUBE" -> 20
+        "TWITTER" -> 12
         else -> 8
     }
 
@@ -477,14 +581,20 @@ class BotManager(
         val bot = task.botId?.let { db.botDao().getById(it) } ?: throw IllegalStateException("Bot no longer exists")
         val text = task.result?.takeIf { it.isNotBlank() } ?: throw IllegalStateException("Approved task has empty draft result")
         when (task.type) {
-            "TELEGRAM_REPLY" -> {
-                TelegramApi(botSecretPlain(bot), proxyProvider()).sendMessage(task.targetExternalId ?: bot.defaultTargetId ?: throw IllegalArgumentException("Missing chat ID"), text)
+            "TELEGRAM_REPLY", "TELEGRAM_POST" -> {
+                TelegramApi(botSecretPlain(bot), proxyProvider(), bot.apiBaseUrl.ifBlank { null }).sendMessage(task.targetExternalId ?: bot.defaultTargetId ?: throw IllegalArgumentException("Missing chat ID"), text)
             }
-            "DISCORD_REPLY" -> {
-                DiscordApi(botSecretPlain(bot), proxyProvider()).sendMessage(task.targetExternalId ?: bot.defaultTargetId ?: throw IllegalArgumentException("Missing channel ID"), text)
+            "DISCORD_REPLY", "DISCORD_POST" -> {
+                DiscordApi(botSecretPlain(bot), proxyProvider(), bot.apiBaseUrl.ifBlank { null }).sendMessage(task.targetExternalId ?: bot.defaultTargetId ?: throw IllegalArgumentException("Missing channel ID"), text)
             }
             "YOUTUBE_REPLY" -> {
                 youtubeApi(bot).replyToComment(task.targetExternalId ?: throw IllegalArgumentException("Missing comment ID"), text)
+            }
+            "TWITTER_REPLY" -> {
+                twitterApiFor(bot).postTweet(text.take(4000), task.targetExternalId)
+            }
+            "X_POST" -> {
+                twitterApiFor(bot).postTweet(text.take(4000), null)
             }
             else -> throw IllegalArgumentException("Not an outbound publish task: ${task.type}")
         }
@@ -503,13 +613,43 @@ class BotManager(
         require(text.isNotBlank()) { "Message cannot be empty" }
         val bot = db.botDao().getById(botId) ?: throw IllegalArgumentException("Bot not found")
         when (bot.platform) {
-            "TELEGRAM" -> TelegramApi(botSecretPlain(bot), proxyProvider()).sendMessage(targetId, text)
-            "DISCORD" -> DiscordApi(botSecretPlain(bot), proxyProvider()).sendMessage(targetId, text)
+            "TELEGRAM" -> TelegramApi(botSecretPlain(bot), proxyProvider(), bot.apiBaseUrl.ifBlank { null }).sendMessage(targetId, text)
+            "DISCORD" -> DiscordApi(botSecretPlain(bot), proxyProvider(), bot.apiBaseUrl.ifBlank { null }).sendMessage(targetId, text)
             "YOUTUBE" -> youtubeApi(bot).replyToComment(targetId, text)
+            "TWITTER" -> if (targetId.isNotBlank()) twitterApiFor(bot).postTweet(text, targetId) else twitterApiFor(bot).postTweet(text, null)
         }
         val convoId = upsertConversation(bot, targetId, "", targetId)
         db.botDao().insertMessage(MessageEntity(UUID.randomUUID().toString(), convoId, "", "ASSISTANT", text, bot.platform, "SENT"))
         zeroTrust.audit("MANUAL_REPLY", bot.platform, true, "sent ${text.length} chars")
         text
+    }
+
+    fun twitterCredsFor(bot: BotEntity): TwitterCredentials {
+        val raw = botSecretPlain(bot)
+        return if (raw.trim().startsWith("{")) appJson.decodeFromString(TwitterCredentials.serializer(), raw)
+            else TwitterCredentials(bearerToken = raw)
+    }
+
+    fun twitterApiFor(bot: BotEntity): TwitterApi =
+        TwitterApi(twitterCredsFor(bot), proxyProvider(), bot.apiBaseUrl.ifBlank { "https://api.x.com" })
+
+    suspend fun publishDirect(botId: String, targetId: String, text: String, kind: String): Result<String> = runCatching {
+        val bot = db.botDao().getById(botId) ?: throw IllegalArgumentException("Bot not found")
+        when (kind) {
+            "X_POST", "TWITTER" -> twitterApiFor(bot).postTweet(text, null)
+            "TELEGRAM_POST", "TELEGRAM_REPLY" -> TelegramApi(botSecretPlain(bot), proxyProvider(), bot.apiBaseUrl.ifBlank { null }).sendMessage(targetId.ifBlank { bot.defaultTargetId.orEmpty() }, text)
+            "DISCORD_POST", "DISCORD_REPLY" -> DiscordApi(botSecretPlain(bot), proxyProvider(), bot.apiBaseUrl.ifBlank { null }).sendMessage(targetId.ifBlank { bot.defaultTargetId.orEmpty() }, text)
+            else -> throw IllegalArgumentException("Unsupported publish kind: $kind")
+        }
+        zeroTrust.audit("DIRECT_POST_PUBLISHED", bot.platform, true, "len=${text.length}")
+        text
+    }
+
+    suspend fun isBotAdminOfChannel(botId: String, channelId: String): Result<Boolean> = runCatching {
+        val bot = db.botDao().getById(botId) ?: throw IllegalArgumentException("Bot not found")
+        when (bot.platform) {
+            "TELEGRAM" -> TelegramApi(botSecretPlain(bot), proxyProvider(), bot.apiBaseUrl.ifBlank { null }).isBotAdminInChat(channelId)
+            else -> true
+        }
     }
 }

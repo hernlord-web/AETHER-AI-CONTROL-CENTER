@@ -115,7 +115,8 @@ class NotificationCenter(private val context: Context, private val db: AetherDat
         body: String,
         priority: Int = 0,
         dedupKey: String = "",
-        dedupWindowMs: Long = 30 * 60 * 1000L
+        dedupWindowMs: Long = 30 * 60 * 1000L,
+        soundUri: String? = null
     ): Boolean {
         val now = System.currentTimeMillis()
         if (dedupKey.isNotBlank() && db.systemDao().findRecentByDedupKey(dedupKey, now - dedupWindowMs) != null) {
@@ -134,7 +135,7 @@ class NotificationCenter(private val context: Context, private val db: AetherDat
         val quiet = isQuietNow(s, nowMin) && priority < 2
         var delivered = false
         if (categoryEnabled && !quiet) {
-            delivered = postOsNotification(category, title, body, priority, s)
+            delivered = postOsNotification(category, title, body, priority, s, soundUri)
         }
         db.systemDao().insertNotification(
             NotificationEntity(
@@ -151,12 +152,25 @@ class NotificationCenter(private val context: Context, private val db: AetherDat
         return delivered
     }
 
-    private fun postOsNotification(category: String, title: String, body: String, priority: Int, s: NotificationSettings): Boolean {
+    private fun postOsNotification(category: String, title: String, body: String, priority: Int, s: NotificationSettings, soundUri: String? = null): Boolean {
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) return false
         val channel = when (category) {
-            NotifyCategories.WEB -> "monitor_alerts"
+            NotifyCategories.WEB -> {
+                if (!soundUri.isNullOrBlank() && soundUri != "default") {
+                    val cid = "monitor_alerts_${kotlin.math.abs(soundUri.hashCode())}"
+                    if (Build.VERSION.SDK_INT >= 26) {
+                        runCatching {
+                            val mgr = context.getSystemService(NotificationManager::class.java)
+                            val ch = NotificationChannel(cid, "Website Change Alerts (Custom)", NotificationManager.IMPORTANCE_HIGH)
+                            ch.setSound(android.net.Uri.parse(soundUri), android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_NOTIFICATION).build())
+                            mgr?.createNotificationChannel(ch)
+                        }
+                    }
+                    cid
+                } else "monitor_alerts"
+            }
             NotifyCategories.BOTS -> "automation"
             NotifyCategories.NETWORK -> "network"
             NotifyCategories.QUEUE, NotifyCategories.AI -> "queue"
@@ -176,7 +190,10 @@ class NotificationCenter(private val context: Context, private val db: AetherDat
             .setAutoCancel(true)
             .setPriority(if (priority >= 2) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
             .setVibrate(if (s.vibration) longArrayOf(0, 180, 80, 180) else longArrayOf(0))
-            .apply { if (!s.sound) setSilent(true) }
+            .apply {
+                if (!s.sound) setSilent(true)
+                else if (!soundUri.isNullOrBlank() && Build.VERSION.SDK_INT < 26) setSound(android.net.Uri.parse(soundUri))
+            }
             .build()
         return try {
             NotificationManagerCompat.from(context).notify((System.currentTimeMillis() % 100000).toInt(), n)

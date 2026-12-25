@@ -33,6 +33,7 @@ class QueueEngine(
     private val linkIntelligence: LinkIntelligence,
     private val notifications: NotificationCenter,
     private val zeroTrust: ZeroTrust,
+    private val llmCompletionProvider: (() -> com.aether.controlcenter.ai.LlmCompletionService)? = null,
     private val botManagerProvider: () -> BotManager
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -117,7 +118,8 @@ class QueueEngine(
         systemPrompt: String = "",
         personaId: String? = null,
         priority: Int = 2,
-        source: String = "AI_STUDIO"
+        source: String = "AI_STUDIO",
+        webSearch: Boolean = false
     ): Result<String> = runCatching {
         require(prompt.isNotBlank()) { "Prompt cannot be empty" }
         zeroTrust.authorize(Permission.RUN_AI, "enqueue AI prompt")
@@ -130,7 +132,8 @@ class QueueEngine(
             prompt = prompt.trim(),
             systemPrompt = systemPrompt,
             priority = priority,
-            requireApproval = false
+            requireApproval = false,
+            extraJson = if (webSearch) buildJsonObject { put("webSearch", true) }.toString() else "{}"
         )
         db.queueDao().insertIgnore(task)
         startLoop()
@@ -226,7 +229,7 @@ class QueueEngine(
             val current = db.queueDao().getById(task.id)
             if (current?.status == "CANCELLED") return
             val msg = e.message ?: e.javaClass.simpleName
-            if (task.retryCount < task.maxRetries && e !is SecurityException && !msg.contains("No GGUF model")) {
+            if (task.retryCount < task.maxRetries && e !is SecurityException && !msg.contains("No GGUF model") && !msg.contains("No GGUF model in library") && !msg.contains("No Free/Custom API profile")) {
                 db.queueDao().update(
                     task.copy(
                         status = "PENDING",
@@ -247,7 +250,7 @@ class QueueEngine(
 
     private suspend fun executeTask(task: QueueTaskEntity) {
         when (task.type) {
-            "TELEGRAM_REPLY", "DISCORD_REPLY", "YOUTUBE_REPLY" -> {
+            "TELEGRAM_REPLY", "DISCORD_REPLY", "YOUTUBE_REPLY", "TWITTER_REPLY", "X_POST", "TELEGRAM_POST", "DISCORD_POST" -> {
                 val extraObj = runCatching { appJson.parseToJsonElement(task.extraJson).jsonObject }.getOrNull()
                 val alreadyApproved = extraObj?.get("approved")?.jsonPrimitive?.booleanOrNull == true
                 if (alreadyApproved && !task.result.isNullOrBlank()) {
@@ -292,7 +295,7 @@ class QueueEngine(
 
     private suspend fun generateDraft(task: QueueTaskEntity): String {
         val persona = task.personaId?.let { db.personaDao().getById(it) } ?: db.personaDao().active()
-        val isOutboundBot = task.type in listOf("TELEGRAM_REPLY", "DISCORD_REPLY", "YOUTUBE_REPLY")
+        val isOutboundBot = task.type in listOf("TELEGRAM_REPLY", "DISCORD_REPLY", "YOUTUBE_REPLY", "TWITTER_REPLY", "X_POST", "TELEGRAM_POST", "DISCORD_POST")
         val retrieved = if (persona?.allowKnowledge != false) {
             knowledgeEngine.retrieve(
                 query = task.prompt,
@@ -335,6 +338,22 @@ class QueueEngine(
             "Recent conversation:\n$history\n\nUser request:\n${task.prompt}"
         } else task.prompt
 
+        val extra = runCatching { appJson.parseToJsonElement(task.extraJson).jsonObject }.getOrNull()
+        val wantSearch = extra?.get("webSearch")?.jsonPrimitive?.booleanOrNull ?: false
+        val useDirect = extra?.get("directUserLanguage")?.jsonPrimitive?.booleanOrNull ?: !isOutboundBot
+        val svc = llmCompletionProvider?.invoke()
+        if (svc != null) {
+            return svc.complete(
+                prompt = fullPrompt,
+                systemPrompt = systemBase,
+                persona = persona,
+                useWebSearch = wantSearch,
+                maxTokensOverride = if (isOutboundBot) 350 else null,
+                preferDirectUserLanguage = useDirect
+            ) { token ->
+                tokenStream.tryEmit(task.id to token)
+            }
+        }
         val sb = StringBuilder()
         aiEngine.generate(
             fullPrompt,

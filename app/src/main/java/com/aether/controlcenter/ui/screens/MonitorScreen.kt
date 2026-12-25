@@ -1,503 +1,537 @@
 package com.aether.controlcenter.ui.screens
 
 import android.annotation.SuppressLint
+import android.media.RingtoneManager
+import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.webkit.CookieManager
+import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import androidx.compose.foundation.background
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import com.aether.controlcenter.data.db.MonitorSiteEntity
-import com.aether.controlcenter.data.db.MonitorTargetEntity
-import com.aether.controlcenter.data.db.SnapshotEntity
+import com.aether.controlcenter.data.db.*
 import com.aether.controlcenter.monitor.ConditionGroup
-import com.aether.controlcenter.monitor.ConditionRule
+import com.aether.controlcenter.monitor.MonitorSettingsStore
+import com.aether.controlcenter.monitor.MonitorStrings
 import com.aether.controlcenter.monitor.TargetDescriptor
+import com.aether.controlcenter.monitor.parseSelectorPayload
 import com.aether.controlcenter.ui.BC
-import com.aether.controlcenter.ui.ButtonCatalog
 import com.aether.controlcenter.ui.action
 import com.aether.controlcenter.ui.components.*
-import com.aether.controlcenter.ui.components.IconButton as AetherIconButton
 import com.aether.controlcenter.ui.forItem
 import com.aether.controlcenter.ui.theme.LocalExtendedColors
 import com.aether.controlcenter.ui.vm.MonitorViewModel
 import com.aether.controlcenter.util.appJson
+import com.aether.controlcenter.work.Scheduler
 import kotlinx.serialization.json.*
+import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private class AetherJsBridge(
-    private val onSelectedJson: (String) -> Unit
-) {
+object MonitorLaunchBus { val pendingUrl = kotlinx.coroutines.flow.MutableStateFlow<String?>(null) }
+
+private val PickerGreen = Color(0xFF2E8B57)
+private val PickerGreenBright = Color(0xFF34A853)
+
+private class MonitorJsBridge(val onJson: (String) -> Unit) {
     @JavascriptInterface
-    fun onCandidate(json: String) {
-        onSelectedJson(json)
-    }
+    fun onCandidate(json: String) { onJson(json) }
 }
 
-private fun unwrapJsString(raw: String?): String {
+private fun unwrapJs(raw: String?): String {
     if (raw.isNullOrBlank() || raw == "null") return ""
     return runCatching { appJson.decodeFromString<String>(raw) }.getOrDefault(raw)
+}
+
+private fun normalizeBrowserUrl(raw: String): String {
+    val t = raw.trim()
+    if (t.isBlank()) return "https://www.bing.com"
+    if (t.startsWith("http://") || t.startsWith("https://") || t.startsWith("about:") || t.startsWith("data:")) return t
+    return if (!t.contains(' ') && t.contains('.')) "https://$t"
+    else "https://html.duckduckgo.com/?q=${URLEncoder.encode(t, "UTF-8")}"
 }
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun WebMonitorScreen(vm: MonitorViewModel) {
+    val context = LocalContext.current
+    val ext = LocalExtendedColors.current
     val sites by vm.sites.collectAsState()
-    val selectedSiteId by vm.selectedSiteId.collectAsState()
-    val targets by vm.selectedTargets.collectAsState()
     val changes by vm.recentChanges.collectAsState()
-    val snapshots by vm.snapshots.collectAsState()
-    val activeSnapTarget by vm.activeSnapshotTarget.collectAsState()
+    val selectedSiteId by vm.selectedSiteId.collectAsState()
+    val selectedTargets by vm.selectedTargets.collectAsState()
     val busy by vm.busy.collectAsState()
     val lastSummary by vm.lastSummary.collectAsState()
-    val ext = LocalExtendedColors.current
-    val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-    val bridgeJs = remember { context.assets.open("selector_bridge.js").bufferedReader().use { it.readText() } }
+    val prefs by vm.monitorPrefs.collectAsState()
+    val aiBusy by vm.aiBusy.collectAsState()
+    val aiReply by vm.aiBrowserReply.collectAsState()
 
-    var tab by remember { mutableStateOf("browser") }
-    var urlText by remember { mutableStateOf("https://example.com") }
+    val s = { key: String -> MonitorStrings.of(prefs.languageTag, key) }
+
+    var tab by remember { mutableStateOf(0) }
+    var urlText by remember { mutableStateOf("https://www.bing.com") }
     var currentUrl by remember { mutableStateOf(urlText) }
-    var progress by remember { mutableStateOf(0) }
-    var pageError by remember { mutableStateOf<String?>(null) }
+    var progress by remember { mutableStateOf(100) }
     var desktopMode by remember { mutableStateOf(false) }
     var selectMode by remember { mutableStateOf(false) }
-    var multiSelect by remember { mutableStateOf(false) }
-    var excludeMode by remember { mutableStateOf(false) }
     var selectedItems by remember { mutableStateOf<List<Pair<TargetDescriptor, Boolean>>>(emptyList()) }
-    var selectionMsg by remember { mutableStateOf<String?>(null) }
-
-    var dialog by remember { mutableStateOf<String?>(null) }
-    var siteName by remember { mutableStateOf("") }
-    var siteUrl by remember { mutableStateOf("") }
-    var siteInterval by remember { mutableStateOf("30") }
-    var siteNotify by remember { mutableStateOf(true) }
-    var editingSite by remember { mutableStateOf<MonitorSiteEntity?>(null) }
-
-    var targetLabel by remember { mutableStateOf("") }
-    var targetKind by remember { mutableStateOf("TEXT") }
-    var targetInterval by remember { mutableStateOf("0") }
-    var targetSiteChoice by remember { mutableStateOf("NEW_SITE") }
-    var newSiteNameForTarget by remember { mutableStateOf("") }
-    var manualCss by remember { mutableStateOf("") }
-    var editingTarget by remember { mutableStateOf<MonitorTargetEntity?>(null) }
-    var condOperator by remember { mutableStateOf("OR") }
-    var rule1Op by remember { mutableStateOf("CONTAINS") }
-    var rule1Val by remember { mutableStateOf("") }
-    var rule2Op by remember { mutableStateOf("LESS_THAN") }
-    var rule2Val by remember { mutableStateOf("") }
-
-    var similarCount by remember { mutableIntStateOf(0) }
-    var similarPreviews by remember { mutableStateOf<List<String>>(emptyList()) }
-
-    var snapTargetId by remember { mutableStateOf<String?>(null) }
-    var snapA by remember { mutableStateOf<String?>(null) }
-    var snapB by remember { mutableStateOf<String?>(null) }
+    var showHelp by remember { mutableStateOf(false) }
+    var boxMode by remember { mutableStateOf(false) }
+    var aiBarOpen by remember { mutableStateOf(false) }
+    var aiInput by remember { mutableStateOf("") }
 
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
-    val wvHolder = remember { arrayOfNulls<WebView>(1) }
-
-    fun evalJs(code: String, cb: (String) -> Unit = {}) {
-        val w = wvHolder[0] ?: return
-        w.evaluateJavascript(code) { raw -> cb(unwrapJsString(raw)) }
-    }
-
-    fun injectBridge(enableSelection: Boolean? = null) {
-        evalJs(bridgeJs)
-        val on = enableSelection ?: selectMode
-        evalJs("window.__aether.enable($on); window.__aether.setFlags($multiSelect, $excludeMode);")
-    }
+    val bridgeJs = remember { context.assets.open("selector_bridge.js").bufferedReader().use { it.readText() } }
 
     fun applySelectionJson(json: String) {
-        val list = com.aether.controlcenter.monitor.parseSelectorPayload(json)
-        selectedItems = list
-        runCatching {
-            val msg = appJson.parseToJsonElement(json).jsonObject["message"]?.jsonPrimitive?.contentOrNull
-            if (msg != null) selectionMsg = msg
+        val parsed = parseSelectorPayload(json)
+        if (parsed.isNotEmpty() || json.contains("\"selected\":[]")) selectedItems = parsed
+    }
+    val currentApply = rememberUpdatedState(::applySelectionJson)
+
+    val webView = remember {
+        WebView(context).apply {
+            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.loadWithOverviewMode = true
+            settings.useWideViewPort = true
+            settings.builtInZoomControls = true
+            settings.displayZoomControls = false
+            settings.allowFileAccess = true
+            settings.allowContentAccess = true
+            @Suppress("DEPRECATION")
+            settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        }
+    }
+    val currentSelectMode = rememberUpdatedState(selectMode)
+
+    LaunchedEffect(Unit) {
+        webView.webViewClient = object : WebViewClient() {
+            override fun onPageStarted(view: WebView?, u: String?, favicon: android.graphics.Bitmap?) {
+                if (u != null) { currentUrl = u; urlText = u }
+                progress = 15
+            }
+            override fun onPageFinished(view: WebView?, u: String?) {
+                if (u != null) { currentUrl = u; urlText = u }
+                progress = 100
+                if (currentSelectMode.value) {
+                    view?.evaluateJavascript(bridgeJs) {}
+                    view?.evaluateJavascript("window.__aether && window.__aether.enable(true);", null)
+                }
+            }
+        }
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView?, newProgress: Int) { progress = newProgress }
+        }
+        webView.addJavascriptInterface(MonitorJsBridge { json ->
+            mainHandler.post {
+                if (currentSelectMode.value) currentApply.value(json)
+            }
+        }, "AetherBridge")
+        webView.loadUrl(urlText)
+    }
+
+    LaunchedEffect(Unit) {
+        MonitorLaunchBus.pendingUrl.collect { u ->
+            if (!u.isNullOrBlank()) {
+                MonitorLaunchBus.pendingUrl.value = null
+                tab = 0
+                selectMode = false
+                urlText = u
+                currentUrl = u
+                webView.loadUrl(u)
+            }
         }
     }
 
-    LaunchedEffect(selectMode, multiSelect, excludeMode) {
+    LaunchedEffect(selectMode) {
         if (selectMode) {
-            injectBridge(true)
+            webView.evaluateJavascript(bridgeJs) {
+                webView.evaluateJavascript("window.__aether.enable(true); window.__aether.enableBox($boxMode);", null)
+            }
         } else {
-            evalJs("if (window.__aether) window.__aether.enable(false);")
+            webView.evaluateJavascript("window.__aether && window.__aether.enable(false);", null)
         }
     }
 
-    DisposableEffect(lifecycleOwner) {
-        val obs = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_RESUME -> wvHolder[0]?.onResume()
-                Lifecycle.Event.ON_PAUSE -> wvHolder[0]?.onPause()
-                else -> {}
+    fun evalJs(js: String, cb: (String) -> Unit = {}) {
+        webView.evaluateJavascript(js) { raw -> cb(unwrapJs(raw)) }
+    }
+
+    fun enterSelectMode() {
+        selectedItems = emptyList()
+        tab = 0
+        selectMode = true
+    }
+
+    fun exitSelectMode() {
+        selectMode = false
+        evalJs("if (window.__aether) { window.__aether.clear(); window.__aether.enable(false); }")
+    }
+
+    fun confirmPickerTop() {
+        if (selectedItems.isNotEmpty()) {
+            evalJs("document.documentElement.outerHTML") { domHtml ->
+                vm.savePickedTargetsAutoSite(currentUrl, currentUrl, selectedItems, liveDomHtml = domHtml.ifBlank { null }) { boxMode = false; exitSelectMode() }
+            }
+        } else {
+            evalJs("(window.__aether ? window.__aether.getState() : '{\"selected\":[]}')") { stJson ->
+                val fromJs = parseSelectorPayload(stJson)
+                selectedItems = fromJs
+                evalJs("document.documentElement.outerHTML") { domHtml ->
+                    vm.savePickedTargetsAutoSite(currentUrl, currentUrl, fromJs, liveDomHtml = domHtml.ifBlank { null }) { boxMode = false; exitSelectMode() }
+                }
             }
         }
-        lifecycleOwner.lifecycle.addObserver(obs)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(obs)
-            wvHolder[0]?.let { w -> w.post { runCatching { w.destroy() } } }
-            wvHolder[0] = null
+    }
+
+    val ringtoneLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        val uri: Uri? = res.data?.let {
+            if (Build.VERSION.SDK_INT >= 33) it.getParcelableExtra(RingtoneManager.EXTRA_RINGTONE_PICKED_URI, Uri::class.java)
+            else @Suppress("DEPRECATION") it.getParcelableExtra<Uri>(RingtoneManager.EXTRA_RINGTONE_PICKED_URI)
+        }
+        if (uri != null) {
+            val title = runCatching { RingtoneManager.getRingtone(context, uri)?.getTitle(context) }.getOrNull() ?: "Custom Ringtone"
+            vm.updateMonitorPrefs { it.copy(ringtoneUri = uri.toString(), ringtoneTitle = title) }
         }
     }
 
-    if (dialog == "similarPreview") {
+    var settingsDialog by remember { mutableStateOf<String?>(null) } // lang, net, wifi, mobile
+    var manualTargetSite by remember { mutableStateOf<MonitorSiteEntity?>(null) }
+    var addSiteOpen by remember { mutableStateOf(false) }
+
+    settingsDialog?.let { which ->
         AlertDialog(
-            onDismissRequest = { dialog = null; evalJs("window.__aether.clear();") },
-            title = { Text("Similar Elements Preview ($similarCount found)") },
+            onDismissRequest = { settingsDialog = null },
+            title = {
+                Text(
+                    when (which) {
+                        "lang" -> s("choose_lang"); "net" -> s("auto_checks")
+                        "wifi" -> s("freq_wifi"); else -> s("freq_mobile")
+                    }
+                )
+            },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Previewing up to ${similarPreviews.size} matches on the page before confirmation. Nothing is saved until you confirm and add monitoring targets.", style = MaterialTheme.typography.bodySmall)
-                    LazyColumn(Modifier.heightIn(max = 280.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        items(similarPreviews) { p ->
-                            Text("• $p", style = MaterialTheme.typography.bodySmall)
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    when (which) {
+                        "lang" -> MonitorSettingsStore.LANGUAGES.forEach { (tag, native, _) ->
+                            Row(
+                                Modifier.fillMaxWidth().clickable {
+                                    vm.updateMonitorPrefs { p -> p.copy(languageTag = tag) }; settingsDialog = null
+                                }.padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(selected = prefs.languageTag == tag, onClick = null)
+                                Spacer(Modifier.width(10.dp)); Text(native)
+                            }
+                        }
+                        "net" -> listOf("WIFI_AND_MOBILE" to s("net_wifi_mobile"), "WIFI_ONLY" to s("net_wifi_only"), "MANUAL" to s("net_manual")).forEach { (key, label) ->
+                            Row(
+                                Modifier.fillMaxWidth().clickable {
+                                    vm.updateMonitorPrefs { p -> p.copy(networkMode = key) }; settingsDialog = null
+                                }.padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(selected = prefs.networkMode == key, onClick = null)
+                                Spacer(Modifier.width(10.dp)); Text(label)
+                            }
+                        }
+                        else -> MonitorSettingsStore.INTERVAL_OPTIONS.forEach { (mins, label) ->
+                            val curVal = if (which == "wifi") prefs.wifiIntervalMinutes else prefs.mobileIntervalMinutes
+                            Row(
+                                Modifier.fillMaxWidth().clickable {
+                                    vm.updateMonitorPrefs { p -> if (which == "wifi") p.copy(wifiIntervalMinutes = mins) else p.copy(mobileIntervalMinutes = mins) }
+                                    settingsDialog = null
+                                }.padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(selected = curVal == mins, onClick = null)
+                                Spacer(Modifier.width(10.dp)); Text(label)
+                            }
                         }
                     }
                 }
             },
-            confirmButton = {
-                PrimaryButton(action(BC.monSelectSimilarConfirm) {
-                    evalJs("window.__aether.commitSimilar()") { res -> applySelectionJson(res) }
-                    dialog = null
-                })
-            },
-            dismissButton = { SecondaryButton(action(BC.dialogCancel) { dialog = null; evalJs("window.__aether.clear();") }) }
+            confirmButton = { TextButton(onClick = { settingsDialog = null }) { Text("Close") } }
         )
     }
 
-    if (dialog == "saveDescriptors") {
-        val effectiveInterval = targetInterval.toIntOrNull() ?: 0
+    if (showHelp) {
         AlertDialog(
-            onDismissRequest = { dialog = null },
-            title = { Text("Add monitoring target (${selectedItems.size} selected)") },
+            onDismissRequest = { showHelp = false },
+            title = { Text(s("select_area")) },
+            text = { Text(s("pick_help")) },
+            confirmButton = { TextButton(onClick = { showHelp = false }) { Text("OK") } }
+        )
+    }
+
+    manualTargetSite?.let { site ->
+        var lbl by remember { mutableStateOf("") }
+        var css by remember { mutableStateOf("") }
+        var kind by remember { mutableStateOf("TEXT") }
+        AlertDialog(
+            onDismissRequest = { manualTargetSite = null },
+            title = { Text("Add CSS Target • ${site.name}") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    DropdownMenu(
-                        label = "Destination Website",
-                        selected = if (targetSiteChoice == "NEW_SITE") "＋ Create new site for current page" else (sites.firstOrNull { it.id == targetSiteChoice }?.name ?: "Select site"),
-                        options = listOf("NEW_SITE" to "＋ Create new site for current page") + sites.map { it.id to it.name },
-                        onSelected = { targetSiteChoice = it }
-                    )
-                    if (targetSiteChoice == "NEW_SITE") {
-                        InputField(newSiteNameForTarget, { newSiteNameForTarget = it }, "New site name")
-                        Text("URL: $currentUrl", style = MaterialTheme.typography.bodySmall)
-                    }
-                    InputField(targetLabel, { targetLabel = it }, "Target label")
-                    DropdownMenu("Value kind", targetKind, listOf("TEXT", "HTML", "PRICE", "IMAGE", "ATTR").map { it to it }, { targetKind = it })
-                    InputField(targetInterval, { targetInterval = it.filter { ch -> ch.isDigit() } }, "Override interval min (0 = site default)")
-                    Text("Condition rules can be added after saving via Edit Conditions on each target.", style = MaterialTheme.typography.bodySmall)
+                    InputField(lbl, { lbl = it }, "Label (e.g. Product price)")
+                    InputField(css, { css = it }, "CSS selector (e.g. .price, h2 > span)")
+                    ChoiceChips(listOf("TEXT" to "Text", "HTML" to "HTML", "ATTR" to "Link (href)", "IMAGE" to "Image"), kind, { kind = it })
                 }
             },
             confirmButton = {
-                PrimaryButton(action(BC.monSaveTarget, enabled = selectedItems.isNotEmpty()) {
-                    val saveInto: (String) -> Unit = { sid ->
-                        vm.saveDescriptorTargets(sid, selectedItems, targetLabel, targetKind, effectiveInterval, null) {
-                            dialog = null
-                            selectedItems = emptyList()
-                        }
-                    }
-                    if (targetSiteChoice == "NEW_SITE") {
-                        vm.addSite(newSiteNameForTarget.ifBlank { "Page " + currentUrl.take(28) }, currentUrl, siteInterval.toIntOrNull() ?: 30, true) {
-                            vm.selectedSiteId.value?.let(saveInto)
-                        }
-                    } else saveInto(targetSiteChoice)
-                })
+                PrimaryButton(action(BC.monManualTarget.copy(id = "btn_mon_manual_save_${site.id.take(8)}"), enabled = css.isNotBlank()) {
+                    vm.addManualTarget(site.id, lbl, css, kind, 0, null)
+                    manualTargetSite = null
+                }, textOverride = "Add Target")
             },
-            dismissButton = { SecondaryButton(action(BC.dialogCancel) { dialog = null }) }
+            dismissButton = { SecondaryButton(action(BC.dialogCancel) { manualTargetSite = null }) }
         )
     }
 
-    if (dialog == "addSite" || dialog == "editSite") {
-        val editing = editingSite
+    if (addSiteOpen) {
+        var name by remember { mutableStateOf("") }
+        var url by remember { mutableStateOf("") }
+        var interval by remember { mutableStateOf(prefs.wifiIntervalMinutes.toString()) }
+        var notify by remember { mutableStateOf(prefs.notifyOnChanges) }
         AlertDialog(
-            onDismissRequest = { dialog = null },
-            title = { Text(if (editing == null) "Add Website" else "Edit Website") },
+            onDismissRequest = { addSiteOpen = false },
+            title = { Text("Add Website to Monitor") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    InputField(siteName, { siteName = it }, "Website name")
-                    InputField(siteUrl, { siteUrl = it }, "https:// URL")
-                    DropdownMenu("Check interval (minutes)", siteInterval, listOf(1, 5, 15, 30, 60, 360, 720, 1440).map { it.toString() to "$it min" }, { siteInterval = it })
-                    ToggleSwitch("Notify on matching change", siteNotify, { siteNotify = it })
+                    InputField(name, { name = it }, "Website name")
+                    InputField(url, { url = it }, "https://example.com/page")
+                    InputField(interval, { interval = it.filter { c -> c.isDigit() } }, "Check interval minutes")
+                    ToggleSwitch("Notify on changes", notify, { notify = it })
+                    Text("Tip: for JavaScript-heavy sites like YouTube, open the page in Browser → Select Area to pick rendered items, and use JS DOM Check.", style = MaterialTheme.typography.labelSmall)
                 }
             },
             confirmButton = {
-                PrimaryButton(action(BC.monSaveSite.forItem(dialog ?: "add"), enabled = siteUrl.isNotBlank() && siteName.isNotBlank()) {
-                    if (editing == null) {
-                        vm.addSite(siteName, siteUrl, siteInterval.toIntOrNull() ?: 30, siteNotify) { dialog = null }
-                    } else {
-                        vm.saveSite(editing.copy(name = siteName.trim(), url = siteUrl.trim(), intervalMinutes = siteInterval.toIntOrNull() ?: 30, notifyOnChange = siteNotify))
-                        dialog = null
-                    }
+                PrimaryButton(action(BC.monSaveSite, enabled = url.isNotBlank()) {
+                    vm.addSite(name, url, interval.toIntOrNull() ?: prefs.wifiIntervalMinutes, notify)
+                    addSiteOpen = false
                 })
             },
-            dismissButton = { SecondaryButton(action(BC.dialogCancel) { dialog = null }) }
+            dismissButton = { SecondaryButton(action(BC.dialogCancel) { addSiteOpen = false }) }
         )
     }
 
-    if (dialog == "manualCss") {
-        AlertDialog(
-            onDismissRequest = { dialog = null },
-            title = { Text("Add CSS Selector Target") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Valid CSS selectors are validated with Jsoup before saving (e.g. .price, #stock-status).", style = MaterialTheme.typography.bodySmall)
-                    InputField(targetLabel, { targetLabel = it }, "Label")
-                    InputField(manualCss, { manualCss = it }, "CSS selector")
-                    DropdownMenu("Value kind", targetKind, listOf("TEXT", "HTML", "PRICE", "IMAGE", "ATTR").map { it to it }, { targetKind = it })
-                    InputField(targetInterval, { targetInterval = it.filter { ch -> ch.isDigit() } }, "Override interval min (0 = site default)")
+    CompositionLocalProvider(LocalLayoutDirection provides (if (prefs.isRtl && tab == 3) LayoutDirection.Rtl else LayoutDirection.Ltr)) {
+        Column(Modifier.fillMaxSize()) {
+            if (!selectMode) {
+                TabRow(selectedTabIndex = tab) {
+                    Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text(s("tab_browser"), maxLines = 1, style = MaterialTheme.typography.labelMedium) })
+                    Tab(selected = tab == 1, onClick = { tab = 1; if (selectedSiteId == null && sites.isNotEmpty()) vm.selectSite(sites.first().id) }, text = { Text(s("tab_monitors"), maxLines = 1, style = MaterialTheme.typography.labelMedium) })
+                    Tab(selected = tab == 2, onClick = { tab = 2 }, text = { Text(s("tab_activity"), maxLines = 1, style = MaterialTheme.typography.labelMedium) })
+                    Tab(selected = tab == 3, onClick = { tab = 3 }, text = { Text(s("tab_settings"), maxLines = 1, style = MaterialTheme.typography.labelMedium) })
                 }
-            },
-            confirmButton = {
-                PrimaryButton(action(BC.monSaveTarget, enabled = !selectedSiteId.isNullOrBlank() && manualCss.isNotBlank()) {
-                    val sid = selectedSiteId
-                    if (sid != null) {
-                        vm.addManualTarget(sid, targetLabel, manualCss, targetKind, targetInterval.toIntOrNull() ?: 0, null)
-                        dialog = null
-                        manualCss = ""
-                    }
-                })
-            },
-            dismissButton = { SecondaryButton(action(BC.dialogCancel) { dialog = null }) }
-        )
-    }
+            }
 
-    editingTarget?.let { t ->
-        val ops = listOf("EQUALS", "CONTAINS", "NOT_CONTAINS", "GREATER_THAN", "LESS_THAN", "INCREASED", "DECREASED", "DECREASED_PERCENT", "ADDED", "REMOVED", "REGEX")
-        val opLabels = ops.map { it to it.replace('_', ' ') }
-        AlertDialog(
-            onDismissRequest = { editingTarget = null },
-            title = { Text("Target Settings & Smart Conditions") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(t.label, style = MaterialTheme.typography.titleSmall)
-                    Text(t.cssSelector, style = MaterialTheme.typography.bodySmall)
-                    DropdownMenu("Value kind", targetKind, listOf("TEXT", "HTML", "PRICE", "IMAGE", "ATTR").map { it to it }, { targetKind = it })
-                    InputField(targetInterval, { targetInterval = it.filter { ch -> ch.isDigit() } }, "Override interval min (0 = site default)")
-                    DropdownMenu("Condition logic", condOperator, listOf("OR" to "OR — match any rule", "AND" to "AND — match all rules"), { condOperator = it })
-                    DropdownMenu("Rule 1", rule1Op, opLabels, { rule1Op = it })
-                    InputField(rule1Val, { rule1Val = it }, "Rule 1 value (e.g. 500, in stock)")
-                    DropdownMenu("Rule 2", rule2Op, opLabels, { rule2Op = it })
-                    InputField(rule2Val, { rule2Val = it }, "Rule 2 value (optional)")
-                }
-            },
-            confirmButton = {
-                PrimaryButton(action(ButtonCatalog.monitorConditionSave) {
-                    val rules = mutableListOf<ConditionRule>()
-                    if (rule1Val.isNotBlank() || rule1Op in listOf("INCREASED", "DECREASED")) rules.add(ConditionRule(rule1Op, rule1Val))
-                    if (rule2Val.isNotBlank() || rule2Op in listOf("INCREASED", "DECREASED")) rules.add(ConditionRule(rule2Op, rule2Val))
-                    vm.updateTargetSettings(t, targetKind, targetInterval.toIntOrNull() ?: 0, ConditionGroup(condOperator, rules))
-                    editingTarget = null
-                })
-            },
-            dismissButton = { SecondaryButton(action(BC.dialogCancel) { editingTarget = null }) }
-        )
-    }
-
-    Column(Modifier.fillMaxSize()) {
-        ChoiceChips(
-            options = listOf("browser" to "Integrated Browser", "sites" to "Sites & Targets (${sites.size})", "history" to "History & Diff"),
-            selected = tab,
-            onSelect = { tab = it },
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-        )
-        lastSummary?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(horizontal = 14.dp, vertical = 2.dp)) }
-
-        when (tab) {
-            "browser" -> {
+            if (tab == 0) {
                 Column(Modifier.fillMaxSize()) {
-                    Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        AetherIconButton(action(BC.monBrowserBack, enabled = wvHolder[0]?.canGoBack() == true) { wvHolder[0]?.goBack() })
-                        AetherIconButton(action(BC.monBrowserForward, enabled = wvHolder[0]?.canGoForward() == true) { wvHolder[0]?.goForward() })
-                        AetherIconButton(action(BC.monBrowserReload) { wvHolder[0]?.reload() })
-                        OutlinedTextField(
-                            value = urlText, onValueChange = { urlText = it },
-                            modifier = Modifier.weight(1f), singleLine = true,
-                            label = { Text("URL", style = MaterialTheme.typography.labelSmall) }
+                    if (selectMode) {
+                        // ---- Screenshot 2: "Select the Area" / "What matters to you?" header ----
+                        Surface(color = MaterialTheme.colorScheme.primaryContainer, tonalElevation = 2.dp) {
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                IconButton(onClick = { exitSelectMode() }, modifier = Modifier.testTag(BC.monCancelSelection.id)) {
+                                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                                }
+                                Column(Modifier.weight(1f)) {
+                                    Text(s("select_area"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                    Text(s("what_matters"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                IconButton(onClick = { showHelp = true }) {
+                                    Icon(Icons.Default.HelpOutline, contentDescription = "Help", tint = MaterialTheme.colorScheme.primary)
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp), color = PickerGreenBright,
+                                    modifier = Modifier.size(44.dp).testTag(BC.monConfirmSelection.id).clickable { confirmPickerTop() }
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(Icons.Default.Check, contentDescription = "Confirm", tint = Color.White, modifier = Modifier.size(28.dp))
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        // ---- Normal Browser controls ----
+                        Column(Modifier.padding(horizontal = 8.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                IconButton(action(BC.monBrowserBack, enabled = true) { if (webView.canGoBack()) webView.goBack() })
+                                IconButton(action(BC.monBrowserForward, enabled = true) { if (webView.canGoForward()) webView.goForward() })
+                                IconButton(action(BC.monBrowserReload) { webView.reload() })
+                                FilterChip(
+                                    selected = desktopMode,
+                                    onClick = {
+                                        desktopMode = !desktopMode
+                                        webView.settings.userAgentString = if (desktopMode) "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36" else null
+                                        webView.reload()
+                                    },
+                                    label = { Text("Desktop", style = MaterialTheme.typography.labelSmall) }
+                                )
+                                Spacer(Modifier.weight(1f))
+                                TextButton(onClick = { aiBarOpen = !aiBarOpen }) {
+                                    Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp)); Text("AI Browser")
+                                }
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                OutlinedTextField(
+                                    value = urlText, onValueChange = { urlText = it },
+                                    singleLine = true, modifier = Modifier.weight(1f).testTag("mon_url_input"),
+                                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
+                                )
+                                PrimaryButton(action(BC.monBrowserGo) { webView.loadUrl(normalizeBrowserUrl(urlText)) }, textOverride = "Go")
+                            }
+                            if (progress in 1..99) LinearProgressIndicator(progress = { progress / 100f }, modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+
+                    // Shared WebView slot (same position across selectMode toggles)
+                    Box(Modifier.fillMaxWidth().weight(1f)) {
+                        AndroidView(
+                            factory = {
+                                (webView.parent as? ViewGroup)?.removeView(webView)
+                                webView
+                            },
+                            update = { _ -> },
+                            modifier = Modifier.fillMaxSize()
                         )
-                        AetherIconButton(action(BC.monBrowserGo, enabled = urlText.startsWith("http")) { wvHolder[0]?.loadUrl(urlText) })
                     }
-                    if (progress in 1..99) LinearProgressIndicator(progress = { progress / 100f }, modifier = Modifier.fillMaxWidth())
-                    pageError?.let { ErrorState(it, Modifier.padding(horizontal = 12.dp, vertical = 2.dp)) }
 
-                    // Contextual selection toolbar with exact required labels
-                    LazyColumn(Modifier.fillMaxWidth().heightIn(max = 132.dp), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
-                        item {
-                            FlowRowCompact {
-                                SecondaryButton(action(BC.monSelectArea) { selectMode = !selectMode }, textOverride = if (selectMode) "Stop Selecting" else "Select Area")
-                                SecondaryButton(action(BC.monChooseThis, enabled = selectMode) { evalJs("window.__aether.chooseThis()") { r -> applySelectionJson(r) } })
-                                SecondaryButton(action(BC.monExpand, enabled = selectMode) { evalJs("window.__aether.expandSelection()") { r -> applySelectionJson(r) } })
-                                SecondaryButton(action(BC.monSimilar, enabled = selectMode) {
-                                    evalJs("window.__aether.includeSimilar(true)") { r ->
-                                        runCatching {
-                                            val o = appJson.parseToJsonElement(r).jsonObject
-                                            if (o["ok"]?.jsonPrimitive?.booleanOrNull == true) {
-                                                similarCount = o["count"]?.jsonPrimitive?.intOrNull ?: 0
-                                                similarPreviews = o["previews"]?.jsonArray?.mapNotNull { p ->
-                                                    val po = p.jsonObject
-                                                    (po["text"]?.jsonPrimitive?.contentOrNull ?: "").take(110).ifBlank { po["css"]?.jsonPrimitive?.contentOrNull }
-                                                } ?: emptyList()
-                                                dialog = "similarPreview"
-                                            } else {
-                                                selectionMsg = o["message"]?.jsonPrimitive?.contentOrNull ?: "Cannot include similar elements here"
+                    if (selectMode) {
+                        // ---- Screenshot 2: green action buttons ----
+                        Surface(tonalElevation = 3.dp, color = MaterialTheme.colorScheme.surface) {
+                            Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text(
+                                        if (selectedItems.size == 1) "1 element selected" else "${selectedItems.size} elements selected",
+                                        style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = PickerGreenBright
+                                    )
+                                    Row {
+                                        TextButton(onClick = { evalJs("window.__aether && window.__aether.undo()") { selectedItems = parseSelectorPayload(it) } }) { Text("Undo", style = MaterialTheme.typography.labelSmall) }
+                                        TextButton(onClick = { evalJs("window.__aether && window.__aether.clear()") { selectedItems = emptyList() } }) { Text("Clear", style = MaterialTheme.typography.labelSmall) }
+                                    }
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    FilterChip(
+                                        selected = boxMode,
+                                        onClick = {
+                                            boxMode = !boxMode
+                                            evalJs("window.__aether && window.__aether.enableBox(${boxMode});")
+                                        },
+                                        label = { Text(if (boxMode) "Box Drag: ON" else "Drag Area Box") },
+                                        modifier = Modifier.testTag("monBoxModeChip")
+                                    )
+                                    Text("Drag a rectangle around content to grab that exact region", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                                }
+                                Button(
+                                    onClick = {
+                                        evalJs("(window.__aether ? window.__aether.expandSelection() : '{\"selected\":[]}')") { res -> applySelectionJson(res) }
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = PickerGreen, contentColor = Color.White),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.fillMaxWidth().height(44.dp).testTag(BC.monExpand.id)
+                                ) { Text(s("expand"), fontWeight = FontWeight.SemiBold) }
+
+                                Button(
+                                    onClick = {
+                                        evalJs("(window.__aether ? window.__aether.commitSimilar() : '{\"selected\":[]}')") { res -> applySelectionJson(res) }
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = PickerGreen, contentColor = Color.White),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.fillMaxWidth().height(44.dp).testTag(BC.monSimilar.id)
+                                ) { Text(s("similar"), fontWeight = FontWeight.SemiBold) }
+
+                                Button(
+                                    onClick = {
+                                        evalJs("(window.__aether ? window.__aether.chooseThis() : '{\"selected\":[]}')") { res -> applySelectionJson(res) }
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = PickerGreenBright, contentColor = Color.White),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.fillMaxWidth().height(44.dp).testTag(BC.monChooseThis.id)
+                                ) { Text(s("choose"), fontWeight = FontWeight.SemiBold) }
+                            }
+                        }
+                    } else {
+                        // ---- Normal browser action row + AI browser bar ----
+                        Surface(tonalElevation = 2.dp) {
+                            Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    PrimaryButton(action(BC.monSelectArea) { enterSelectMode() })
+                                    SecondaryButton(
+                                        action(BC.monCheckBrowserDom, enabled = busy == null) {
+                                            evalJs("document.documentElement.outerHTML") { html ->
+                                                val site = sites.firstOrNull { it.id == selectedSiteId } ?: sites.firstOrNull { currentUrl.startsWith(it.url.trimEnd('/')) }
+                                                if (html.isBlank()) vm.showLocalHint("Page HTML not ready yet") else if (site != null) vm.checkViaBrowserDom(site.id, html) else vm.saveBrowserHtmlAsSite(currentUrl, html)
                                             }
-                                        }
-                                    }
-                                })
-                                PrimaryButton(action(BC.monConfirmSelection, enabled = selectMode || selectedItems.isNotEmpty()) { selectMode = false })
-                                SecondaryButton(action(BC.monCancelSelection) { selectMode = false; selectedItems = emptyList(); evalJs("window.__aether.clear(); window.__aether.enable(false);") })
-                                TextActionButton(action(BC.monUndo, enabled = selectMode) { evalJs("window.__aether.undo()") { r -> applySelectionJson(r) } })
-                                TextActionButton(action(BC.monRedo, enabled = selectMode) { evalJs("window.__aether.redo()") { r -> applySelectionJson(r) } })
-                                TextActionButton(action(BC.monClear, enabled = selectMode || selectedItems.isNotEmpty()) { selectedItems = emptyList(); evalJs("window.__aether.clear()") { r -> applySelectionJson(r) } })
-                                PrimaryButton(action(BC.monAddTarget, enabled = selectedItems.isNotEmpty()) {
-                                    targetSiteChoice = selectedSiteId ?: "NEW_SITE"
-                                    newSiteNameForTarget = ""
-                                    targetLabel = selectedItems.firstOrNull()?.first?.previewText?.take(32).orEmpty()
-                                    dialog = "saveDescriptors"
-                                })
-                                SecondaryButton(action(BC.monMultiSelect) { multiSelect = !multiSelect })
-                                SecondaryButton(action(BC.monExcludeMode) { excludeMode = !excludeMode })
-                                SecondaryButton(action(BC.monBrowserDesktop) {
-                                    desktopMode = !desktopMode
-                                    wvHolder[0]?.settings?.userAgentString = if (desktopMode) "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36" else null
-                                    wvHolder[0]?.settings?.useWideViewPort = desktopMode
-                                    wvHolder[0]?.settings?.loadWithOverviewMode = desktopMode
-                                    wvHolder[0]?.reload()
-                                })
-                            }
-                        }
-                    }
-
-                    Text(
-                        "Mode: ${if (selectMode) "SELECTING" else "Browsing"} • Multi-select: ${if (multiSelect) "ON" else "OFF"} • Exclude: ${if (excludeMode) "ON" else "OFF"} • Selected: ${selectedItems.size} item(s)" + (selectionMsg?.let { " • $it" } ?: ""),
-                        style = MaterialTheme.typography.labelSmall,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
-                    )
-
-                    AndroidView(
-                        modifier = Modifier.fillMaxSize(),
-                        factory = { ctx ->
-                            WebView(ctx).apply {
-                                settings.javaScriptEnabled = true
-                                settings.domStorageEnabled = true
-                                settings.builtInZoomControls = true
-                                settings.displayZoomControls = false
-                                CookieManager.getInstance().setAcceptCookie(true)
-                                CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
-                                webViewClient = object : WebViewClient() {
-                                    override fun onPageFinished(view: WebView?, url: String?) {
-                                        url?.let { currentUrl = it; urlText = it }
-                                        pageError = null
-                                        injectBridge(selectMode)
-                                    }
-                                    override fun onReceivedError(view: WebView?, errorCode: Int, description: String?, failingUrl: String?) {
-                                        if (failingUrl == null || failingUrl == view?.url) pageError = "WebView load error ($errorCode): ${description ?: "unknown"}"
-                                    }
+                                        },
+                                        textOverride = "DOM Check Here"
+                                    )
+                                    SecondaryButton(action(BC.monAddSite) { addSiteOpen = true })
                                 }
-                                webChromeClient = object : WebChromeClient() {
-                                    override fun onProgressChanged(view: WebView?, newProgress: Int) { progress = newProgress }
-                                }
-                                addJavascriptInterface(AetherJsBridge { payload ->
-                                    mainHandler.post { applySelectionJson(payload) }
-                                }, "AetherBridge")
-                                loadUrl(urlText)
-                                wvHolder[0] = this
-                            }
-                        }
-                    )
-                }
-            }
-
-            "sites" -> {
-                LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    item {
-                        FlowRowCompact {
-                            PrimaryButton(action(BC.monAddSite) {
-                                siteName = ""; siteUrl = currentUrl; siteInterval = "30"; siteNotify = true; editingSite = null; dialog = "addSite"
-                            })
-                            SecondaryButton(action(BC.monManualTarget, enabled = !selectedSiteId.isNullOrBlank()) {
-                                targetLabel = ""; manualCss = ""; targetKind = "TEXT"; targetInterval = "0"; dialog = "manualCss"
-                            })
-                            SecondaryButton(action(BC.monHistory) { tab = "history" })
-                        }
-                    }
-                    item {
-                        DashboardCard {
-                            Text("Android background scheduling: intervals < 15 min run while the app is in the foreground; WorkManager enforces a 15-minute minimum in background. Robots.txt and a 5s per-host polite delay are respected; CAPTCHAs or auth walls are never bypassed.", style = MaterialTheme.typography.bodySmall)
-                        }
-                    }
-                    if (sites.isEmpty()) item { EmptyState("No monitored websites", "Add a website or select elements in the Integrated Browser.") }
-                    items(sites, key = { it.id }) { s ->
-                        val isSel = s.id == selectedSiteId
-                        DashboardCard(
-                            title = s.name,
-                            modifier = Modifier.clickable { vm.selectSite(s.id) },
-                            headerTrailing = { StatusBadge(s.lastStatus, statusColor(s.lastStatus)) }
-                        ) {
-                            Text(s.url, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            if (isSel) StatusBadge("SELECTED SITE", ext.success)
-                            s.lastError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-                            DropdownMenu("Interval (minutes)", s.intervalMinutes.toString(), listOf(1, 5, 15, 30, 60, 360, 720, 1440).map { it.toString() to "$it min" }, { v -> vm.saveSite(s.copy(intervalMinutes = v.toInt())) })
-                            ToggleSwitch("Monitoring active", s.active, { vm.saveSite(s.copy(active = it)) })
-                            FlowRowCompact {
-                                PrimaryButton(action(BC.monCheckNow.forItem(s.id), loading = busy != null) { vm.checkSite(s.id) })
-                                SecondaryButton(action(BC.monCheckBrowserDom.forItem(s.id), enabled = wvHolder[0] != null, loading = busy != null) {
-                                    evalJs("document.documentElement.outerHTML") { html ->
-                                        if (html.isBlank()) vm.checkSite(s.id) else vm.checkViaBrowserDom(s.id, html)
-                                    }
-                                })
-                                SecondaryButton(action(BC.monToggleSite.forItem(s.id)) { vm.saveSite(s.copy(active = !s.active)) }, textOverride = if (s.active) "Pause" else "Resume")
-                                SecondaryButton(action(BC.monAddSite.forItem("ed" + s.id)) {
-                                    editingSite = s; siteName = s.name; siteUrl = s.url; siteInterval = s.intervalMinutes.toString(); siteNotify = s.notifyOnChange; dialog = "editSite"
-                                }, textOverride = "Edit Site")
-                                DangerButton(action(BC.monDeleteSite.forItem(s.id)) { vm.deleteSite(s) })
-                            }
-                            if (isSel) {
-                                HorizontalDivider()
-                                Text("Targets for ${s.name} (${targets.size})", style = MaterialTheme.typography.titleSmall)
-                                if (targets.isEmpty()) Text("No targets yet. Use Select Area in browser or Add CSS Target.", style = MaterialTheme.typography.bodySmall)
-                                targets.forEach { t ->
-                                    DashboardCard {
-                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                            Text(t.label, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-                                            StatusBadge(if (t.isExcluded) "EXCLUDED" else if (!t.lastFound) "TARGET_NOT_FOUND" else t.kind, statusColor(if (t.lastFound) "OK" else "ERROR"))
-                                        }
-                                        Text("CSS: ${t.cssSelector}", style = MaterialTheme.typography.bodySmall)
-                                        if (t.currentValue.isNotBlank()) Text("Value: ${t.currentValue.take(160)}", style = MaterialTheme.typography.bodySmall)
-                                        Text("Confidence: ${"%.2f".format(t.lastConfidence)} • Interval override: ${if (t.intervalMinutes > 0) "${t.intervalMinutes}m" else "site default"}", style = MaterialTheme.typography.labelSmall)
-                                        if (t.conditionJson.isNotBlank()) Text("Conditions: ${t.conditionJson}", style = MaterialTheme.typography.labelSmall)
-                                        FlowRowCompact {
-                                            SecondaryButton(action(ButtonCatalog.monitorConditionSave.forItem(t.id)) {
-                                                editingTarget = t; targetKind = t.kind; targetInterval = t.intervalMinutes.toString()
-                                                condOperator = "OR"; rule1Op = "CONTAINS"; rule1Val = ""; rule2Op = "LESS_THAN"; rule2Val = ""
-                                                runCatching {
-                                                    val g = appJson.decodeFromString(ConditionGroup.serializer(), t.conditionJson)
-                                                    condOperator = g.operator; g.rules.getOrNull(0)?.let { rule1Op = it.op; rule1Val = it.value }; g.rules.getOrNull(1)?.let { rule2Op = it.op; rule2Val = it.value }
+                                lastSummary?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                                if (aiBarOpen) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        OutlinedTextField(
+                                            value = aiInput, onValueChange = { aiInput = it },
+                                            placeholder = { Text("AI browse: e.g. search noita on YouTube and summarize…") },
+                                            singleLine = true, modifier = Modifier.weight(1f).testTag("ai_browser_input"),
+                                            textStyle = MaterialTheme.typography.bodySmall
+                                        )
+                                        PrimaryButton(
+                                            action(BC.studioRun.copy(id = "btn_ai_browser_run"), enabled = aiInput.isNotBlank() && !aiBusy, loading = aiBusy) {
+                                                val promptToSend = aiInput
+                                                val jscode = """(function(){try{return JSON.stringify({title:document.title,text:(document.body?document.body.innerText:'').substring(0,6500),links:Array.from(document.querySelectorAll('a,button')).slice(0,70).map(function(e,i){return (i+1)+': '+((e.innerText||e.value||'').trim().replace(/\s+/g,' ').substring(0,90))+(e.href?(' -> '+e.href):'')}).join('\n')})}catch(err){return '{}'}})()"""
+                                                evalJs(jscode) { jsonStr ->
+                                                    val obj = runCatching { appJson.parseToJsonElement(jsonStr).jsonObject }.getOrNull()
+                                                    val title = obj?.get("title")?.jsonPrimitive?.contentOrNull ?: ""
+                                                    val text = obj?.get("text")?.jsonPrimitive?.contentOrNull ?: ""
+                                                    val links = obj?.get("links")?.jsonPrimitive?.contentOrNull ?: ""
+                                                    vm.runAiBrowser(promptToSend, currentUrl, title, text, links) { cmd ->
+                                                        mainHandler.post { executeAiAction(webView, cmd, urlText) }
+                                                    }
                                                 }
-                                            }, textOverride = "Edit Conditions")
-                                            SecondaryButton(action(BC.monExcludeTarget.forItem(t.id)) { vm.toggleExclude(t) }, textOverride = if (t.isExcluded) "Include" else "Exclude")
-                                            SecondaryButton(action(BC.monHistory.forItem(t.id)) { vm.loadSnapshots(t.id); snapTargetId = t.id; snapA = null; snapB = null; tab = "history" })
-                                            DangerButton(action(BC.monDeleteTarget.forItem(t.id)) { vm.deleteTarget(t) })
+                                            },
+                                            textOverride = "Ask"
+                                        )
+                                    }
+                                    aiReply?.let { reply ->
+                                        Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(8.dp)) {
+                                            SelectionContainer {
+                                                Text(reply, modifier = Modifier.fillMaxWidth().heightIn(max = 130.dp).verticalScroll(rememberScrollState()).padding(8.dp), style = MaterialTheme.typography.bodySmall)
+                                            }
                                         }
                                     }
                                 }
@@ -505,62 +539,193 @@ fun WebMonitorScreen(vm: MonitorViewModel) {
                         }
                     }
                 }
-            }
-
-            "history" -> {
+            } else if (tab == 1) {
+                // ---- Monitors tab ----
                 LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     item {
-                        DashboardCard(title = "Snapshots & Visual Diff") {
-                            Text("Tap 'View Snapshots & Diff' on a target (Sites tab) to load its last 50 snapshots, then pick Snapshot A and B.", style = MaterialTheme.typography.bodySmall)
-                            if (snapTargetId != null) Text("Showing snapshots for target: $snapTargetId (${snapshots.size} loaded)", style = MaterialTheme.typography.labelSmall)
-                        }
-                    }
-                    if (snapshots.isNotEmpty()) {
-                        item {
-                            DashboardCard(title = "Compare Two Snapshots") {
-                                ChoiceChips(options = snapshots.map { it.id to it.status + " " + SimpleDateFormat("MM-dd HH:mm", Locale.US).format(Date(it.createdAt)) }, selected = snapA ?: "", onSelect = { snapA = it })
-                                Text("A = baseline / earlier", style = MaterialTheme.typography.labelSmall)
-                                ChoiceChips(options = snapshots.map { it.id to it.status + " " + SimpleDateFormat("MM-dd HH:mm", Locale.US).format(Date(it.createdAt)) }, selected = snapB ?: "", onSelect = { snapB = it })
-                                val a = snapshots.firstOrNull { it.id == snapA }
-                                val b = snapshots.firstOrNull { it.id == snapB }
-                                if (a != null && b != null) {
-                                    val diff = vm.compareSnapshots(a, b)
-                                    StatusBadge(diff.summaryLine(), MaterialTheme.colorScheme.primary)
-                                    LazyColumn(Modifier.heightIn(max = 360.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        items(diff.entries.filter { it.type != "UNCHANGED" }.take(80)) { e ->
-                                            val bg = when (e.type) {
-                                                "ADDED" -> ext.success.copy(alpha = 0.16f)
-                                                "REMOVED" -> MaterialTheme.colorScheme.error.copy(alpha = 0.16f)
-                                                else -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.18f)
-                                            }
-                                            Column(Modifier.fillMaxWidth().background(bg, RoundedCornerShape(6.dp)).padding(8.dp)) {
-                                                Text(e.type, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                                                if (e.oldValue.isNotBlank()) Text("- ${e.oldValue.take(200)}", style = MaterialTheme.typography.bodySmall)
-                                                if (e.newValue.isNotBlank()) Text("+ ${e.newValue.take(200)}", style = MaterialTheme.typography.bodySmall)
-                                            }
-                                        }
-                                    }
+                        DashboardCard("Monitored Websites (${sites.size})") {
+                            Text("HTTP checks fetch HTML directly (respecting robots.txt). JS DOM Check renders JavaScript pages in a real WebView — ideal for YouTube, React/Vue apps and dynamic prices.", style = MaterialTheme.typography.bodySmall)
+                            FlowRowCompact {
+                                PrimaryButton(action(BC.monAddSite) { addSiteOpen = true })
+                                SecondaryButton(action(BC.monCheckNow) { Scheduler.runMonitorCheckNow(context); vm.checkAllDueNow() }, textOverride = "Check All Due Now")
+                            }
+                            if (selectedSiteId != null) {
+                                FlowRowCompact {
+                                    SecondaryButton(action(BC.monManualTarget) { sites.firstOrNull { it.id == selectedSiteId }?.let { manualTargetSite = it } }, textOverride = "Add CSS Target")
                                 }
                             }
                         }
                     }
-                    item { Text("Recent Change Events (${changes.size})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold) }
-                    if (changes.isEmpty()) item { EmptyState("No change events recorded", "Run Check Now on a site with saved targets to capture a baseline and later detect changes.") }
-                    items(changes, key = { it.id }) { c ->
-                        DashboardCard {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text(SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(c.createdAt)), style = MaterialTheme.typography.labelSmall)
-                                StatusBadge(if (c.triggeredRules) "RULE MATCHED" else "CHANGED", if (c.triggeredRules) ext.warning else MaterialTheme.colorScheme.secondary)
+                    if (sites.isEmpty()) item { EmptyState("No websites monitored yet", "Add a website here or tap Select Area in Browser to point-and-click elements to track.") }
+                    items(sites, key = { it.id }) { site ->
+                        val expanded = selectedSiteId == site.id
+                        val targets = if (expanded) selectedTargets else emptyList()
+                        DashboardCard(
+                            title = site.name,
+                            headerTrailing = { StatusBadge(site.lastStatus, statusColor(site.lastStatus)) },
+                            modifier = Modifier.clickable { vm.selectSite(if (expanded) null else site.id) }
+                        ) {
+                            Text(site.url, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                            Text("Every ${site.intervalMinutes} min • notify ${if (site.notifyOnChange) "on" else "off"} • ${if (site.active) "active" else "paused"}", style = MaterialTheme.typography.labelSmall)
+                            site.lastError?.let { ErrorState(it) }
+                            FlowRowCompact {
+                                PrimaryButton(action(BC.monCheckNow.forItem(site.id), loading = busy == "check" && expanded) { vm.checkSite(site.id) }, textOverride = "Check Now")
+                                SecondaryButton(action(BC.monCheckBrowserDom.forItem("hd_${site.id}"), loading = busy == "headless") { vm.checkSiteHeadless(site, desktop = desktopMode) }, textOverride = "JS DOM Check")
+                                SecondaryButton(action(BC.monBrowserGo.forItem(site.id)) { urlText = site.url; currentUrl = site.url; webView.loadUrl(site.url); tab = 0 }, textOverride = "Open in Browser")
                             }
-                            Text(c.summary, style = MaterialTheme.typography.bodyMedium)
-                            Text("Before: ${c.previousValue.take(140)}", style = MaterialTheme.typography.bodySmall)
-                            Text("After: ${c.newValue.take(140)}", style = MaterialTheme.typography.bodySmall)
-                            Text("Notified: ${c.notified}", style = MaterialTheme.typography.labelSmall)
-                            SecondaryButton(action(BC.monHistory.forItem("chg" + c.id.take(8))) { vm.loadSnapshots(c.targetId); snapTargetId = c.targetId; snapA = null; snapB = null })
+                            FlowRowCompact {
+                                SecondaryButton(action(BC.monSelectArea.forItem("pick_${site.id}")) {
+                                    vm.selectSite(site.id); urlText = site.url; currentUrl = site.url; webView.loadUrl(site.url); enterSelectMode()
+                                }, textOverride = "Open & Pick Area")
+                                SecondaryButton(action(BC.monToggleSite.forItem(site.id)) { vm.saveSite(site.copy(active = !site.active)) }, textOverride = if (site.active) "Pause" else "Resume")
+                                DangerButton(action(BC.monDeleteSite.forItem(site.id)) { vm.deleteSite(site) }, textOverride = "Remove")
+                            }
+                            if (expanded) {
+                                HorizontalDivider(Modifier.padding(vertical = 4.dp))
+                                Text("Targets (${targets.size}) — tap website to collapse", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                                if (targets.isEmpty()) Text("No targets yet. Use Open & Pick Area or Add CSS Target.", style = MaterialTheme.typography.labelSmall)
+                                targets.forEach { t ->
+                                    Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(8.dp)) {
+                                        Column(Modifier.fillMaxWidth().padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                                Text(t.label, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                                                StatusBadge(if (!t.lastFound && t.currentHash.isNotBlank()) "NOT FOUND" else if (t.currentHash.isBlank()) "NO BASELINE" else "OK", if (!t.lastFound && t.currentHash.isNotBlank()) MaterialTheme.colorScheme.error else ext.success)
+                                            }
+                                            Text(t.cssSelector, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
+                                            if (t.currentValue.isNotBlank()) Text("Value: ${t.currentValue.take(160)}", style = MaterialTheme.typography.bodySmall)
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Text("Exclude", style = MaterialTheme.typography.labelSmall, modifier = Modifier.weight(1f))
+                                                Switch(checked = t.isExcluded, onCheckedChange = { vm.toggleExclude(t) }, modifier = Modifier.size(32.dp))
+                                                Spacer(Modifier.width(12.dp))
+                                                TextButton(onClick = { vm.deleteTarget(t) }) { Text("Delete", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall) }
+                                            }
+                                        }
+                                    }
+                                    Spacer(Modifier.height(4.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (tab == 2) {
+                // ---- Activity tab ----
+                LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (changes.isEmpty()) item { EmptyState("No change events yet", "Changes to monitored targets and 'Target Not Found' transitions appear here with diffs.") }
+                    items(changes, key = { it.id }) { ev ->
+                        val siteName = sites.firstOrNull { it.id == ev.siteId }?.name ?: ev.siteId.take(8)
+                        DashboardCard(title = ev.summary.take(90), headerTrailing = { StatusBadge(if (ev.notified) "ALERTED" else "LOGGED", if (ev.notified) ext.warning else MaterialTheme.colorScheme.onSurfaceVariant) }) {
+                            Text(siteName + " • " + SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(ev.createdAt)), style = MaterialTheme.typography.labelSmall)
+                            if (ev.previousValue.isNotBlank()) Text("Before: ${ev.previousValue.take(200)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                            if (ev.newValue.isNotBlank()) Text("Now: ${ev.newValue.take(200)}", style = MaterialTheme.typography.bodySmall, color = ext.success)
+                        }
+                    }
+                }
+            } else {
+                // ---- Settings tab matching Screenshot 1 ----
+                val languageLabel = MonitorSettingsStore.LANGUAGES.firstOrNull { it.first == prefs.languageTag }?.second ?: "English"
+                val networkLabel = when (prefs.networkMode) {
+                    "WIFI_ONLY" -> s("net_wifi_only")
+                    "MANUAL" -> s("net_manual")
+                    else -> s("net_wifi_mobile")
+                }
+                val defaultRingTitle = MonitorSettingsStore.LANGUAGES.firstOrNull { it.first == prefs.languageTag }?.third ?: "Default (Alpha)"
+
+                LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
+                    item {
+                        SettingsHeaderRow(title = s("choose_lang"))
+                        ClickableSettingRow(value = languageLabel, onClick = { settingsDialog = "lang" }, testTag = "mon_lang_row")
+                    }
+                    item {
+                        SettingsHeaderRow(title = s("auto_checks"))
+                        ClickableSettingRow(value = networkLabel, onClick = { settingsDialog = "net" }, testTag = "mon_auto_net_row")
+                        CheckboxSettingRow(label = s("standby"), checked = prefs.standbyChecks, onChange = { v -> vm.updateMonitorPrefs { it.copy(standbyChecks = v) } }, tag = "mon_standby_cb")
+                        CheckboxSettingRow(label = s("anon"), checked = prefs.anonymousReports, onChange = { v -> vm.updateMonitorPrefs { it.copy(anonymousReports = v) } }, tag = "mon_anon_cb")
+                    }
+                    item {
+                        SettingsHeaderRow(title = s("check_interval"))
+                        ClickableSettingRow(title = s("freq_wifi"), value = MonitorSettingsStore.intervalLabel(prefs.wifiIntervalMinutes), onClick = { settingsDialog = "wifi" }, testTag = "mon_freq_wifi_row")
+                        ClickableSettingRow(title = s("freq_mobile"), value = MonitorSettingsStore.intervalLabel(prefs.mobileIntervalMinutes), onClick = { settingsDialog = "mobile" }, testTag = "mon_freq_mobile_row")
+                    }
+                    item {
+                        SettingsHeaderRow(title = s("notifications"))
+                        CheckboxSettingRow(label = s("notify_changes"), checked = prefs.notifyOnChanges, onChange = { v -> vm.updateMonitorPrefs { it.copy(notifyOnChanges = v) } }, tag = "mon_notify_changes_cb")
+                        ClickableSettingRow(
+                            title = s("ringtone"),
+                            value = prefs.ringtoneTitle.ifBlank { defaultRingTitle },
+                            onClick = {
+                                val intent = android.content.Intent(RingtoneManager.ACTION_RINGTONE_PICKER).apply {
+                                    putExtra(RingtoneManager.EXTRA_RINGTONE_TYPE, RingtoneManager.TYPE_NOTIFICATION)
+                                    putExtra(RingtoneManager.EXTRA_RINGTONE_TITLE, s("ringtone"))
+                                    putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_SILENT, true)
+                                    putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_DEFAULT, true)
+                                    val cur = prefs.ringtoneUri
+                                    putExtra(RingtoneManager.EXTRA_RINGTONE_EXISTING_URI, when {
+                                        cur.isBlank() || cur == "default" -> RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                                        else -> Uri.parse(cur)
+                                    })
+                                }
+                                runCatching { ringtoneLauncher.launch(intent) }
+                            },
+                            testTag = "mon_ringtone_row"
+                        )
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.End) {
+                            TextButton(onClick = { vm.updateMonitorPrefs { it.copy(ringtoneUri = "", ringtoneTitle = defaultRingTitle) } }) { Text("Reset to ${defaultRingTitle}", style = MaterialTheme.typography.labelSmall) }
                         }
                     }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun SettingsHeaderRow(title: String) {
+    Surface(color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f), modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
+        Text(title, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+    }
+}
+
+@Composable
+private fun ClickableSettingRow(title: String? = null, value: String, onClick: () -> Unit, testTag: String) {
+    Surface(modifier = Modifier.fillMaxWidth().testTag(testTag).clickable { onClick() }) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                if (title != null) Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                Text(value, style = if (title != null) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge, color = if (title != null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface)
+            }
+            Icon(Icons.Default.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+private fun CheckboxSettingRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit, tag: String) {
+    Surface(modifier = Modifier.fillMaxWidth().testTag(tag).clickable { onChange(!checked) }) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(label, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+            Checkbox(checked = checked, onCheckedChange = onChange, modifier = Modifier.testTag("${tag}_box"))
+        }
+    }
+}
+
+private fun executeAiAction(webView: WebView, cmd: String, fallbackQuery: String) {
+    val parts = cmd.trim().split(" ", limit = 2)
+    val verb = parts.getOrElse(0) { "" }.uppercase()
+    val arg = parts.getOrElse(1) { "" }.trim()
+    when (verb) {
+        "OPEN" -> if (arg.isNotBlank()) webView.loadUrl(normalizeBrowserUrl(arg))
+        "SEARCH" -> webView.loadUrl("https://html.duckduckgo.com/?q=${URLEncoder.encode(arg.ifBlank { fallbackQuery }, "UTF-8")}")
+        "BACK" -> if (webView.canGoBack()) webView.goBack()
+        "SCROLL" -> webView.evaluateJavascript("window.scrollBy(0, ${arg.toIntOrNull() ?: 600});", null)
+        "CLICK_TEXT" -> {
+            val esc = arg.replace("\\", "\\\\").replace("'", "\\'")
+            val js = """(function(){var t='$esc'.toLowerCase();var els=Array.from(document.querySelectorAll('a,button,[role="button"],input[type="submit"]'));var f=els.find(function(e){var x=((e.innerText||e.value||e.getAttribute('aria-label')||'')).trim().toLowerCase();return x===t})||els.find(function(e){var x=((e.innerText||e.value||e.getAttribute('aria-label')||'')).trim().toLowerCase();return t.length>1&&x.indexOf(t)>=0});if(f){f.click();return 'clicked'}return 'not-found'})()"""
+            webView.evaluateJavascript(js, null)
+        }
+    }
+}
+
+// Small local extensions on MonitorViewModel via public APIs to avoid changing signatures elsewhere
+private fun MonitorViewModel.showLocalHint(msg: String) {
+    com.aether.controlcenter.ui.ToastBus.messages.tryEmit(msg)
 }

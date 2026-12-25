@@ -7,6 +7,10 @@
     excludeMode: false,
     hoverEl: null,
     currentEl: null,
+    boxMode: false,
+    dragBox: null,
+    boxDiv: null,
+    suppressClickUntil: 0,
     history: [],
     future: [],
     selected: [], // {css, exclude}
@@ -118,7 +122,7 @@
     if (state.overlay && document.contains(state.overlay)) return state.overlay;
     var o = document.createElement('div');
     o.id = '__aether_overlay';
-    o.setAttribute('style', 'position:absolute;z-index:2147483646;pointer-events:none;border:3px solid #19C6B3;background:rgba(25,198,179,0.12);display:none;transition:all 60ms;box-shadow:0 0 0 1px rgba(0,0,0,0.4);');
+    o.setAttribute('style', 'position:absolute;z-index:2147483646;pointer-events:none;border:3px dotted #1E90FF;background:rgba(30,144,255,0.18);display:none;transition:all 60ms;box-shadow:0 0 0 1px rgba(0,0,0,0.4);');
     document.documentElement.appendChild(o);
     state.overlay = o;
     return o;
@@ -132,7 +136,7 @@
     o.style.top = (r.top + window.pageYOffset) + 'px';
     o.style.width = Math.max(2, r.width) + 'px';
     o.style.height = Math.max(2, r.height) + 'px';
-    o.style.borderColor = color || (state.excludeMode ? '#E46C75' : '#19C6B3');
+    o.style.borderColor = color || (state.excludeMode ? '#E46C75' : '#1E90FF');
     o.style.display = 'block';
   }
 
@@ -148,7 +152,7 @@
       var r = el.getBoundingClientRect();
       if (r.width === 0 || r.height === 0) return;
       var o = document.createElement('div');
-      o.setAttribute('style', 'position:absolute;z-index:2147483645;pointer-events:none;border:2px solid ' + color + ';background:rgba(85,153,255,0.14);left:' + (r.left + window.pageXOffset) + 'px;top:' + (r.top + window.pageYOffset) + 'px;width:' + r.width + 'px;height:' + r.height + 'px;');
+      o.setAttribute('style', 'position:absolute;z-index:2147483645;pointer-events:none;border:2px dotted ' + color + ';background:rgba(30,144,255,0.18);left:' + (r.left + window.pageXOffset) + 'px;top:' + (r.top + window.pageYOffset) + 'px;width:' + r.width + 'px;height:' + r.height + 'px;');
       document.documentElement.appendChild(o);
       state.previewOverlays.push(o);
     });
@@ -181,6 +185,10 @@
 
   function onClick(e) {
     if (!state.enabled) return;
+    if (state.boxMode || Date.now() < state.suppressClickUntil) {
+      e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
+      return;
+    }
     e.preventDefault();
     e.stopPropagation();
     e.stopImmediatePropagation();
@@ -201,10 +209,26 @@
     if (state.enabled && state.currentEl) positionBox(state.currentEl);
   }
 
+  state.renderSelected = function() {
+    clearPreviewOverlays();
+    var els = [];
+    state.selected.forEach(function(s) {
+      try {
+        var found = document.querySelectorAll(s.css);
+        for (var i = 0; i < found.length && i < 30; i++) els.push(found[i]);
+      } catch (e) {}
+    });
+    if (els.length) highlightList(els, '#1E90FF');
+    if (state.currentEl) positionBox(state.currentEl, '#1E90FF');
+  };
   state.enable = function(on) {
     state.enabled = !!on;
-    if (!on) { hideBox(); clearPreviewOverlays(); }
-    else ensureOverlay();
+    if (!on) { hideBox(); clearPreviewOverlays(); if (state._tick) { clearInterval(state._tick); state._tick = null; } }
+    else {
+      ensureOverlay();
+      state.renderSelected();
+      if (!state._tick) state._tick = setInterval(function() { if (state.enabled) state.renderSelected(); }, 1400);
+    }
   };
   state.setFlags = function(multi, exclude) {
     state.multiSelect = !!multi;
@@ -218,6 +242,7 @@
     if (!state.multiSelect) state.selected = [];
     state.selected.push({css: d.cssSelector, exclude: !!state.excludeMode, descriptor: d});
     positionBox(el);
+    state.renderSelected();
     return JSON.stringify({ok: true, action: 'CHOOSE_THIS', current: d, selected: state.selected});
   };
   state.expandSelection = function() {
@@ -231,6 +256,7 @@
     state.selected = state.selected.filter(function(s) { return s.css !== d.cssSelector; });
     state.selected.push({css: d.cssSelector, exclude: !!state.excludeMode, descriptor: d});
     positionBox(parent);
+    state.renderSelected();
     return JSON.stringify({ok: true, action: 'EXPAND_SELECTION', current: d, selected: state.selected});
   };
   state.includeSimilar = function(applyPreview) {
@@ -264,6 +290,7 @@
       }
     });
     clearPreviewOverlays();
+    state.renderSelected();
     return JSON.stringify({ok: true, action: 'CONFIRM_SIMILAR', selected: state.selected});
   };
   state.removeLastOrSelector = function(css) {
@@ -271,6 +298,7 @@
     if (css) state.selected = state.selected.filter(function(s) { return s.css !== css; });
     else if (state.selected.length) state.selected.pop();
     clearPreviewOverlays();
+    state.renderSelected();
     return JSON.stringify({ok: true, selected: state.selected});
   };
   state.undo = function() {
@@ -293,6 +321,7 @@
     state.currentEl = null;
     clearPreviewOverlays();
     hideBox();
+    state.renderSelected();
     return JSON.stringify({ok: true, selected: []});
   };
   state.getState = function() {
@@ -305,5 +334,121 @@
   document.addEventListener('click', onClick, true);
   window.addEventListener('scroll', onScrollOrResize, {passive: true});
   window.addEventListener('resize', onScrollOrResize);
+
+  function isOverlayNode(n) {
+    return n && (n.id === '__aether_overlay' || n.id === '__aether_box_overlay' || n.id === '__aether_box_dash' || n.getAttribute('data-aether-preview') === '1');
+  }
+  // Mark preview overlays with a data attribute so box picker ignores them
+  var origHighlight = highlightList;
+  highlightList = function(elements, color) {
+    clearPreviewOverlays();
+    elements.slice(0, 100).forEach(function(el) {
+      if (!el || !document.contains(el)) return;
+      var r = el.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) return;
+      var o = document.createElement('div');
+      o.setAttribute('data-aether-preview', '1');
+      o.setAttribute('style', 'position:absolute;z-index:2147483645;pointer-events:none;border:2px dotted ' + color + ';background:rgba(30,144,255,0.18);left:' + (r.left + window.pageXOffset) + 'px;top:' + (r.top + window.pageYOffset) + 'px;width:' + r.width + 'px;height:' + r.height + 'px;');
+      document.documentElement.appendChild(o);
+      state.previewOverlays.push(o);
+    });
+  };
+
+  function cleanOverlaysInDom() {
+    document.querySelectorAll('div').forEach(function(d) {
+      if (d !== state.overlay && d.style && d.style.zIndex === '2147483645' && d.style.pointerEvents === 'none' && d.id !== '__aether_box_dash') {
+        // keep only if tracked in state.previewOverlays
+        if (state.previewOverlays.indexOf(d) < 0 && d.getBoundingClientRect().borderStyle !== '') { /* leave unrelated page nodes alone */ }
+      }
+    });
+  }
+
+  function pickAt(x, y) {
+    var els = document.elementsFromPoint ? document.elementsFromPoint(x, y) : [];
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      if (el && el.nodeType === 1 && !isOverlayNode(el) && el !== state.overlay) return el;
+    }
+    return document.elementFromPoint(x, y);
+  }
+
+  function pickContainerForBox(x0, y0, x1, y1) {
+    var l = Math.min(x0, x1), r = Math.max(x0, x1), t = Math.min(y0, y1), b = Math.max(y0, y1);
+    var bw = r - l, bh = b - t;
+    var base = pickAt((l + r) / 2, (t + b) / 2) || document.body;
+    if (bw < 14 && bh < 14) return base;
+    var el = base;
+    while (el && el.parentElement && el !== document.body && el.tagName !== 'BODY') {
+      var rect = el.getBoundingClientRect();
+      if (rect.width >= bw * 0.78 && rect.height >= bh * 0.78) return el;
+      el = el.parentElement;
+    }
+    return base;
+  }
+
+  function drawBoxDiv(x0, y0, x1, y1) {
+    if (!state.boxDiv || !document.contains(state.boxDiv)) {
+      var d = document.createElement('div');
+      d.id = '__aether_box_dash';
+      document.documentElement.appendChild(d);
+      state.boxDiv = d;
+    }
+    var l = Math.min(x0, x1), t = Math.min(y0, y1);
+    var w = Math.abs(x1 - x0), h = Math.abs(y1 - y0);
+    state.boxDiv.setAttribute('style', 'position:fixed;left:' + l + 'px;top:' + t + 'px;width:' + w + 'px;height:' + h + 'px;z-index:2147483647;pointer-events:none;border:3px dotted #1E90FF;background:rgba(30,144,255,0.18);box-shadow:0 0 0 9999px rgba(0,0,0,0.04);');
+  }
+
+  function removeBoxDiv() {
+    if (state.boxDiv && state.boxDiv.parentNode) state.boxDiv.parentNode.removeChild(state.boxDiv);
+    state.boxDiv = null;
+  }
+
+  function onPointerDown(e) {
+    if (!state.enabled || !state.boxMode) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault(); e.stopPropagation();
+    state.dragBox = { x0: e.clientX, y0: e.clientY, x1: e.clientX, y1: e.clientY };
+    drawBoxDiv(e.clientX, e.clientY, e.clientX, e.clientY);
+  }
+  function onPointerMoveBox(e) {
+    if (!state.enabled || !state.boxMode || !state.dragBox) return;
+    e.preventDefault(); e.stopPropagation();
+    state.dragBox.x1 = e.clientX; state.dragBox.y1 = e.clientY;
+    drawBoxDiv(state.dragBox.x0, state.dragBox.y0, state.dragBox.x1, state.dragBox.y1);
+  }
+  function onPointerUpBox(e) {
+    if (!state.enabled || !state.boxMode || !state.dragBox) return;
+    e.preventDefault(); e.stopPropagation();
+    var d = state.dragBox;
+    state.dragBox = null;
+    removeBoxDiv();
+    state.suppressClickUntil = Date.now() + 450;
+    var el = pickContainerForBox(d.x0, d.y0, d.x1, d.y1);
+    if (el) {
+      pushHistory();
+      state.currentEl = el;
+      if (!state.multiSelect) state.selected = [];
+      var desc = describe(el);
+      var idx = state.selected.findIndex(function(s) { return s.css === desc.cssSelector; });
+      if (idx < 0) state.selected.push({css: desc.cssSelector, exclude: !!state.excludeMode, descriptor: desc});
+      positionBox(el, '#1E90FF');
+      state.renderSelected();
+      if (window.AetherBridge) window.AetherBridge.onCandidate(JSON.stringify({current: desc, selected: state.selected}));
+    }
+  }
+
+  document.addEventListener('pointerdown', onPointerDown, true);
+  document.addEventListener('pointermove', onPointerMoveBox, true);
+  document.addEventListener('pointerup', onPointerUpBox, true);
+  document.addEventListener('pointercancel', onPointerUpBox, true);
+
+  state.enableBox = function(on) {
+    state.boxMode = !!on;
+    state.dragBox = null;
+    if (!on) removeBoxDiv();
+    try { document.documentElement.style.cursor = on ? 'crosshair' : ''; } catch(e) {}
+    return state.boxMode;
+  };
+
   return 'aether-selector-ready';
 })();

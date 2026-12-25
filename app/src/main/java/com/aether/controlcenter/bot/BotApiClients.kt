@@ -38,14 +38,24 @@ data class TgUpdate(
     val userId: String,
     val username: String,
     val text: String,
-    val dateSec: Long
+    val dateSec: Long,
+    val isChannelPost: Boolean = false,
+    val fromIsBot: Boolean = false
 )
 
 data class TgBotIdentity(val id: Long, val username: String, val firstName: String)
 
 class TelegramApi(private val token: String, proxy: Proxy? = null, baseUrlOverride: String? = null) {
     private val client = HttpClients.proxiedClient(proxy, 20, 40)
-    private val baseUrl = (baseUrlOverride ?: "https://api.telegram.org/bot$token/").let { if (it.endsWith("/")) it else "$it/" }
+    private val baseUrl = run {
+        val o = baseUrlOverride?.trim().orEmpty()
+        val raw = when {
+            o.isBlank() -> "https://api.telegram.org/bot$token/"
+            o.contains("/bot") -> o
+            else -> o.removeSuffix("/") + "/bot$token"
+        }
+        if (raw.endsWith("/")) raw else "$raw/"
+    }
 
     private suspend fun call(method: String, payload: JsonObject? = null): JsonElement {
         val builder = Request.Builder().url(baseUrl + method)
@@ -83,12 +93,13 @@ class TelegramApi(private val token: String, proxy: Proxy? = null, baseUrlOverri
             put("offset", offset)
             put("limit", 50)
             put("timeout", timeoutSec)
-            putJsonArray("allowed_updates") { add(JsonPrimitive("message")) }
+            putJsonArray("allowed_updates") { add(JsonPrimitive("message")); add(JsonPrimitive("channel_post")) }
         })
         val arr = r.jsonArray
         return arr.mapNotNull { el ->
             val obj = el.jsonObject
-            val msg = obj["message"]?.jsonObject ?: obj["edited_message"]?.jsonObject ?: return@mapNotNull null
+            val chanPost = obj["channel_post"]?.jsonObject != null
+            val msg = obj["message"]?.jsonObject ?: obj["channel_post"]?.jsonObject ?: obj["edited_message"]?.jsonObject ?: return@mapNotNull null
             val text = msg["text"]?.jsonPrimitive?.content ?: return@mapNotNull null
             if (text.isBlank()) return@mapNotNull null
             val from = msg["from"]?.jsonObject
@@ -105,7 +116,9 @@ class TelegramApi(private val token: String, proxy: Proxy? = null, baseUrlOverri
                 userId = from?.get("id")?.jsonPrimitive?.longOrNull?.toString().orEmpty(),
                 username = from?.get("username")?.jsonPrimitive?.content ?: from?.get("first_name")?.jsonPrimitive?.content.orEmpty(),
                 text = text.take(8000),
-                dateSec = msg["date"]?.jsonPrimitive?.longOrNull ?: 0L
+                dateSec = msg["date"]?.jsonPrimitive?.longOrNull ?: 0L,
+                isChannelPost = chanPost || chat?.get("type")?.jsonPrimitive?.content == "channel",
+                fromIsBot = from?.get("is_bot")?.jsonPrimitive?.booleanOrNull ?: false
             )
         }
     }
@@ -124,6 +137,23 @@ class TelegramApi(private val token: String, proxy: Proxy? = null, baseUrlOverri
         }
         return ids
     }
+
+    suspend fun getChatMemberStatus(chatId: String, userId: Long): String {
+        val r = call("getChatMember", buildJsonObject {
+            val cidLong = chatId.toLongOrNull()
+            if (cidLong != null) put("chat_id", cidLong) else put("chat_id", chatId)
+            put("user_id", userId)
+        }).jsonObject
+        return r["status"]?.jsonPrimitive?.content.orEmpty()
+    }
+
+    suspend fun isBotAdminInChat(chatId: String): Boolean {
+        val me = getMe()
+        val st = getChatMemberStatus(chatId, me.id)
+        return st in setOf("creator", "administrator")
+    }
+
+    suspend fun getBotUsername(): String = getMe().username
 
     companion object {
         fun splitText(text: String, maxLen: Int): List<String> {
@@ -257,7 +287,7 @@ class DiscordGateway(
                                 put("op", 2)
                                 putJsonObject("d") {
                                     put("token", token)
-                                    put("intents", 1 + 512 + 32768)
+                                    put("intents", 1 + 4096 + 512 + 32768)
                                     putJsonObject("properties") {
                                         put("os", "android")
                                         put("browser", "aether-control-center")

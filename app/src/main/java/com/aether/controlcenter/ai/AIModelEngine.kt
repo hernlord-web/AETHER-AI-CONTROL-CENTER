@@ -24,7 +24,10 @@ data class InferenceConfig(
     val contextSize: Int = 4096,
     val threads: Int = 4,
     val maxTokens: Int = 512,
-    val temperature: Float = 0.7f
+    val temperature: Float = 0.7f,
+    val topP: Float = 0.95f,
+    val topK: Int = 40,
+    val repeatPenalty: Float = 1.1f
 )
 
 enum class EngineStatus { UNINITIALIZED, INITIALIZING, READY, LOADING, MODEL_READY, GENERATING, UNLOADING, ERROR }
@@ -47,6 +50,7 @@ interface AIModelEngine {
     val state: StateFlow<EngineState>
     suspend fun loadModel(model: ModelEntity): Result<Unit>
     suspend fun unloadModel(): Result<Unit>
+    suspend fun initEngine(): Result<String> = Result.success("Engine initialized")
     fun generate(prompt: String, systemPrompt: String = "", config: InferenceConfig = InferenceConfig()): Flow<String>
     fun cancelGeneration()
 }
@@ -116,6 +120,13 @@ class LlamaCppModelEngine(private val context: Context) : AIModelEngine {
         }
     }
 
+    override suspend fun initEngine(): Result<String> = withContext(inferenceDispatcher) {
+        runCatching {
+            ensureInitialized()
+            LlamaNativeBridge.systemInfoNative()
+        }
+    }
+
     override suspend fun unloadModel(): Result<Unit> = loadMutex.withLock {
         withContext(inferenceDispatcher) {
             runCatching {
@@ -142,6 +153,12 @@ class LlamaCppModelEngine(private val context: Context) : AIModelEngine {
                 _state.value = _state.value.copy(status = EngineStatus.GENERATING, tokensGenerated = 0)
                 val start = System.currentTimeMillis()
                 LlamaNativeBridge.resetConversationNative()
+                LlamaNativeBridge.setSamplingNative(
+                    config.temperature.coerceIn(0.0f, 2.0f),
+                    config.topP.coerceIn(0.05f, 1.0f),
+                    config.topK.coerceIn(0, 500),
+                    config.repeatPenalty.coerceIn(1.0f, 2.0f)
+                )
                 if (systemPrompt.isNotBlank()) {
                     val s = LlamaNativeBridge.processSystemPromptNative(systemPrompt)
                     if (s != 0) throw IllegalStateException("Failed to process system prompt ($s). It may exceed context size.")

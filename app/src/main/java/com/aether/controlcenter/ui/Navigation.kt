@@ -7,25 +7,32 @@ import androidx.compose.ui.graphics.vector.ImageVector
 data class NavDestination(val route: String, val label: String, val icon: ImageVector, val secondary: Boolean = false)
 
 object NavDest {
+    val VpnFront = NavDestination("vpn_front", "VPN & Aether", Icons.Default.Shield)
     val Dashboard = NavDestination("dashboard", "Dashboard", Icons.Default.Dashboard)
     val AiStudio = NavDestination("ai_studio", "AI Studio", Icons.Default.Psychology)
     val Bots = NavDestination("bots", "Bot Manager", Icons.Default.SmartToy)
+    val Monitor = NavDestination("monitor", "LLM WebMonitor", Icons.Default.Public)
     val Connections = NavDestination("connections", "Connections", Icons.Default.Cable)
-    val Monitor = NavDestination("monitor", "Web Monitor", Icons.Default.Public)
     val Knowledge = NavDestination("knowledge", "Knowledge Base", Icons.Default.MenuBook)
     val Network = NavDestination("network", "Network Manager", Icons.Default.WifiTethering)
     val Settings = NavDestination("settings", "Settings", Icons.Default.Settings)
 
+    val ActiveSearch = NavDestination("active_search", "Active AI Discovery (GGUF)", Icons.Default.TravelExplore, true)
+    val Subscriptions = NavDestination("subscriptions", "Subscription Management", Icons.Default.Subscriptions, true)
+    val ApiProviders = NavDestination("api_providers", "API Providers & Web Search", Icons.Default.Cloud, true)
+    val AetherEngine = NavDestination("aether_engine", "Multi-Engine Lab", Icons.Default.Bolt, true)
+    val Models = NavDestination("models", "Model Library (llama.cpp)", Icons.Default.FolderSpecial, true)
+    val References = NavDestination("references", "References & Proactive", Icons.Default.RssFeed, true)
+    val Terminal = NavDestination("terminal", "Terminal", Icons.Default.Terminal, true)
+    val Workspace = NavDestination("workspace", "Workspace", Icons.Default.Folder, true)
     val Personas = NavDestination("personas", "Persona Management", Icons.Default.Badge, true)
     val Queue = NavDestination("queue", "Queue Management", Icons.Default.Queue, true)
-    val Subscriptions = NavDestination("subscriptions", "Subscription Management", Icons.Default.Subscriptions, true)
     val Developer = NavDestination("developer", "Developer Mode", Icons.Default.Code, true)
     val Admin = NavDestination("admin", "Admin Management", Icons.Default.AdminPanelSettings, true)
     val Notifications = NavDestination("notifications", "Notification History", Icons.Default.Notifications, true)
-    val Models = NavDestination("models", "Model Library", Icons.Default.FolderSpecial, true)
 
-    val main = listOf(Dashboard, AiStudio, Bots, Connections, Monitor, Knowledge, Network, Settings)
-    val secondary = listOf(Personas, Queue, Subscriptions, Developer, Admin, Notifications, Models)
+    val main = listOf(VpnFront, Dashboard, AiStudio, Bots, Monitor, Connections, Knowledge, Network, Settings)
+    val secondary = listOf(ActiveSearch, Subscriptions, ApiProviders, AetherEngine, Models, References, Terminal, Workspace, Personas, Queue, Developer, Admin, Notifications)
     val all = main + secondary
 }
 

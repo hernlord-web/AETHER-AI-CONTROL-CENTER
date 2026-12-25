@@ -43,7 +43,11 @@ class MainActivity : ComponentActivity() {
         setContent {
             val vm: SettingsAdminViewModel = graphViewModel { g, app -> SettingsAdminViewModel(g, app) }
             val themeMode by vm.themeMode.collectAsState()
-            AetherTheme(themeMode = themeMode) {
+            val themeAccent by vm.themeAccent.collectAsState()
+            val themeFontScale by vm.themeFontScale.collectAsState()
+            val liquidGlass by vm.liquidGlassEnabled.collectAsState()
+            val glassStyle by vm.glassStyle.collectAsState()
+            AetherTheme(themeMode = themeMode, accentColorHex = themeAccent, fontScale = themeFontScale, liquidGlass = liquidGlass, glassStyle = glassStyle) {
                 AetherRoot(vm)
             }
         }
@@ -70,11 +74,12 @@ private fun AetherRoot(settingsVm: SettingsAdminViewModel) {
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     val backStackEntry by navController.currentBackStackEntryAsState()
-    val currentRoute = backStackEntry?.destination?.route ?: NavDest.Dashboard.route
+    val currentRoute = backStackEntry?.destination?.route ?: NavDest.VpnFront.route
     val unread by settingsVm.unreadCount.collectAsState()
+    val themeMode by settingsVm.themeMode.collectAsState()
     val oauthRedirect by DeepLinkBus.oauthRedirect.collectAsState()
 
-    val bottomRoutes = setOf("dashboard", "ai_studio", "bots", "monitor")
+    val bottomRoutes = setOf("vpn_front", "dashboard", "ai_studio", "bots")
     val title = NavDest.all.firstOrNull { it.route == currentRoute }?.label ?: "AETHER AI"
 
     fun navigateTab(route: String) {
@@ -109,7 +114,7 @@ private fun AetherRoot(settingsVm: SettingsAdminViewModel) {
     ModalNavigationDrawer(
         drawerState = drawerState,
         drawerContent = {
-            ModalDrawerSheet(modifier = Modifier.width(290.dp)) {
+            ModalDrawerSheet(modifier = Modifier.width(300.dp), drawerContainerColor = MaterialTheme.colorScheme.surface.copy(alpha = if (com.aether.controlcenter.ui.theme.LocalLiquidGlass.current.enabled) 0.88f else 1f)) {
                 Column(Modifier.padding(horizontal = 18.dp, vertical = 16.dp)) {
                     Text("AETHER AI", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
                     Text("CONTROL CENTER • Local-First Automation", style = MaterialTheme.typography.labelSmall)
@@ -149,7 +154,10 @@ private fun AetherRoot(settingsVm: SettingsAdminViewModel) {
             }
         }
     ) {
+        androidx.compose.foundation.layout.Box(Modifier.fillMaxSize()) {
+        com.aether.controlcenter.ui.theme.LiquidBackdrop(dark = themeMode.uppercase() != "LIGHT")
         Scaffold(
+            containerColor = androidx.compose.ui.graphics.Color.Transparent,
             topBar = {
                 TopAppBar(
                     title = title,
@@ -166,21 +174,28 @@ private fun AetherRoot(settingsVm: SettingsAdminViewModel) {
                     onOpenDrawer = { scope.launch { drawerState.open() } }
                 )
             },
-            snackbarHost = { SnackbarHost(snackbarHostState) },
-            containerColor = MaterialTheme.colorScheme.background
+            snackbarHost = { SnackbarHost(snackbarHostState) }
         ) { padding ->
-            Surface(Modifier.fillMaxSize().padding(padding), color = MaterialTheme.colorScheme.background) {
+            Surface(Modifier.fillMaxSize().padding(padding), color = androidx.compose.ui.graphics.Color.Transparent) {
                 NavHost(
                     navController = navController,
-                    startDestination = NavDest.Dashboard.route
+                    startDestination = NavDest.VpnFront.route
                 ) {
+                    composable("vpn_front") {
+                        val vm: VpnFrontViewModel = graphViewModel { g, _ -> VpnFrontViewModel(g) }
+                        VpnFrontScreen(vm, onNavigate = ::navigateTab)
+                    }
+                    composable("active_search") {
+                        val vm: ActiveDiscoveryViewModel = graphViewModel { g, _ -> ActiveDiscoveryViewModel(g) }
+                        ActiveDiscoveryScreen(vm, onNavigate = ::navigateTab)
+                    }
                     composable("dashboard") {
                         val vm: DashboardViewModel = graphViewModel { g, app -> DashboardViewModel(g, app) }
                         DashboardScreen(vm, onNavigate = ::navigateTab)
                     }
                     composable("ai_studio") {
                         val vm: StudioViewModel = graphViewModel { g, app -> StudioViewModel(g, app) }
-                        AiStudioScreen(vm, onOpenModels = { navigateTab("models") })
+                        AiStudioScreen(vm, onOpenModels = { navigateTab("models") }, onOpenApiProviders = { navigateTab("api_providers") })
                     }
                     composable("bots") {
                         val vm: BotViewModel = graphViewModel { g, app -> BotViewModel(g, app) }
@@ -226,12 +241,33 @@ private fun AetherRoot(settingsVm: SettingsAdminViewModel) {
                     composable("notifications") {
                         NotificationHistoryScreen(settingsVm)
                     }
+                    composable("aether_engine") {
+                        val vm: AetherEngineViewModel = graphViewModel { g, _ -> AetherEngineViewModel(g) }
+                        AetherEngineScreen(vm, onNavigate = ::navigateTab)
+                    }
+                    composable("references") {
+                        val vm: ReferencesProactiveViewModel = graphViewModel { g, _ -> ReferencesProactiveViewModel(g) }
+                        ReferencesProactiveScreen(vm)
+                    }
+                    composable("api_providers") {
+                        val vm: ApiProvidersViewModel = graphViewModel { g, _ -> ApiProvidersViewModel(g) }
+                        ApiProvidersScreen(vm, onNavigate = ::navigateTab)
+                    }
+                    composable("terminal") {
+                        val vm: TerminalWorkspaceViewModel = graphViewModel { g, _ -> TerminalWorkspaceViewModel(g) }
+                        TerminalScreen(vm)
+                    }
+                    composable("workspace") {
+                        val vm: TerminalWorkspaceViewModel = graphViewModel { g, _ -> TerminalWorkspaceViewModel(g) }
+                        WorkspaceScreen(vm)
+                    }
                     composable("models") {
                         val vm: ModelLibraryViewModel = graphViewModel { g, _ -> ModelLibraryViewModel(g) }
                         ModelLibraryScreen(vm, onOpenStudio = { navigateTab("ai_studio") })
                     }
                 }
             }
+        }
         }
     }
 }

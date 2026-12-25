@@ -89,7 +89,8 @@ class NetworkManagerService(
     private val db: AetherDatabase,
     private val zeroTrust: ZeroTrust,
     private val notifications: NotificationCenter,
-    val xrayProcess: XrayProcessManager
+    val xrayProcess: XrayProcessManager,
+    val multiEngine: MultiEngineManager = MultiEngineManager(context)
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -127,9 +128,10 @@ class NetworkManagerService(
             TelegramProxyProvider(),
             MasqueGatewayProvider(),
             ZeroTrustAccessProvider(),
-            UnavailableProvider("psiphon", "Psiphon", ProviderMode.SYSTEM_VPN, "Psiphon requires its separate proprietary Android SDK and build credentials; its SDK is not bundled in this open-source build."),
-            UnavailableProvider("lantern", "Lantern", ProviderMode.SYSTEM_VPN, "Lantern requires its separate Go/mobile SDK binary and build chain; it is not bundled in this build."),
-            UnavailableProvider("shard", "Shard", ProviderMode.SYSTEM_VPN, "Shard network provider SDK is not publicly bundled; registered as an independent adapter without simulated connectivity.")
+            EngineProvider(EngineId.AETHER, "aether_core", "Aether Engine (WARP MASQUE/WG)"),
+            EngineProvider(EngineId.PSIPHON, "psiphon", "Psiphon"),
+            EngineProvider(EngineId.LANTERN, "lantern", "Lantern"),
+            EngineProvider(EngineId.SHARD, "shard", "SHARD Node Pool")
         )
         providers = list
         list.forEach { providerMap[it.id] = it }
@@ -182,7 +184,9 @@ class NetworkManagerService(
             val r = provider.connect(configId)
             r.onSuccess { st ->
                 _statuses.value = _statuses.value + (providerId to st)
-                if (provider.mode == ProviderMode.APP_PROXY || provider.mode == ProviderMode.SYSTEM_VPN) {
+                if (provider is EngineProvider) {
+                    _appProxyHostPort.value = "127.0.0.1:${multiEngine.stateOf(provider.engine).socksPort}"
+                } else if (provider.mode == ProviderMode.APP_PROXY || provider.mode == ProviderMode.SYSTEM_VPN) {
                     // App proxy stays available to Bot API / monitor traffic when local Xray SOCKS is running
                     _appProxyHostPort.value = if (provider.mode == ProviderMode.APP_PROXY) "127.0.0.1:${settingsFlow.first().socksPort}" else null
                 }
@@ -204,7 +208,7 @@ class NetworkManagerService(
         val r = p.disconnect()
         r.onSuccess { st ->
             _statuses.value = _statuses.value + (providerId to st)
-            if (_appProxyHostPort.value != null && providerId in setOf("xray_app_proxy", "aether_vpn")) {
+            if (_appProxyHostPort.value != null && (providerId in setOf("xray_app_proxy", "aether_vpn") || p is EngineProvider)) {
                 _appProxyHostPort.value = null
             }
             recordEvent(providerId, "DISCONNECT", p.mode.name, st.detail, true)
@@ -244,7 +248,10 @@ class NetworkManagerService(
         }
     }
 
+    var externalProxyHook: (() -> java.net.Proxy?)? = null
+
     fun activeProxyForHttp(): java.net.Proxy? {
+        externalProxyHook?.let { return it() }
         val hp = _appProxyHostPort.value ?: return null
         val parts = hp.split(':')
         return runCatching { java.net.Proxy(java.net.Proxy.Type.SOCKS, InetSocketAddress(parts[0], parts[1].toInt())) }.getOrNull()
@@ -364,22 +371,8 @@ class NetworkManagerService(
         override val bundledAvailable = true
 
         private fun parseProxyInput(raw: String): Triple<String, String, java.net.Proxy?> {
-            val input = raw.trim()
-            require(input.isNotEmpty()) { "Enter socks5://host:port or tg://proxy?server=... link" }
-            if (input.startsWith("tg://")) {
-                val uri = URI(input)
-                val params = uri.rawQuery.orEmpty().split('&').mapNotNull {
-                    val p = it.split('='); if (p.size == 2) java.net.URLDecoder.decode(p[0], "UTF-8") to java.net.URLDecoder.decode(p[1], "UTF-8") else null
-                }.toMap()
-                val server = params["server"] ?: throw IllegalArgumentException("Missing server in tg link")
-                val port = params["port"]?.toIntOrNull() ?: throw IllegalArgumentException("Missing port in tg link")
-                return Triple(server, "tg://proxy?server=$server&port=$port", null) // MTProto not SOCKS5
-            }
-            val normalized = if (input.startsWith("socks")) input else "socks5://$input"
-            val u = URI(normalized)
-            val host = u.host ?: throw IllegalArgumentException("Invalid proxy host")
-            val port = if (u.port > 0) u.port else 1080
-            return Triple(host, "$host:$port", java.net.Proxy(java.net.Proxy.Type.SOCKS, InetSocketAddress(host, port)))
+            val p = InsideProxyParser.parse(raw)
+            return Triple(p.host, p.label, p.toJavaProxy())
         }
 
         override suspend fun connect(configurationId: String?): Result<ProviderStatus> = runCatching {
@@ -419,7 +412,7 @@ class NetworkManagerService(
             val raw = configurationId ?: throw IllegalArgumentException("Provide proxy config to test")
             val t0 = SystemClock.elapsedRealtime()
             val (server, label, socksProxy) = parseProxyInput(raw)
-            val port = if (socksProxy != null) URI(if (raw.startsWith("socks")) raw else "socks5://$raw").port.let { if (it > 0) it else 1080 } else raw.substringAfter("port=").takeWhile { it.isDigit() }.toInt()
+            val port = InsideProxyParser.parse(raw).port
             Socket().use { it.connect(InetSocketAddress(server, port), 5000) }
             TestOutcome(true, SystemClock.elapsedRealtime() - t0, "TCP endpoint $server:$port reachable")
         }
@@ -520,6 +513,50 @@ class NetworkManagerService(
         override suspend fun testConnection(configurationId: String?): Result<TestOutcome> = runCatching {
             val (ms, info) = testMtls(settingsFlow.first())
             TestOutcome(true, ms, info)
+        }
+    }
+
+    /** Allow engine screens to route app-level OkHttp traffic (bots, web search, monitor) through a local engine SOCKS port. */
+    fun setManualAppProxyHostPort(hp: String?) {
+        _appProxyHostPort.value = hp
+    }
+
+    fun activeEngineStateFlow() = multiEngine.states
+
+    inner class EngineProvider(
+        val engine: EngineId,
+        override val id: String,
+        override val displayName: String
+    ) : NetworkProvider {
+        override val mode = ProviderMode.APP_PROXY
+        override val bundledAvailable: Boolean
+            get() = java.io.File(context.applicationInfo.nativeLibraryDir, engine.binaryName).isFile
+
+        private fun statusFrom(st: com.aether.controlcenter.network.EngineUiState): ProviderStatus {
+            val ps = when {
+                st.starting -> ProviderConnectionState.CONNECTING
+                st.running -> ProviderConnectionState.CONNECTED
+                st.error != null -> ProviderConnectionState.ERROR
+                else -> ProviderConnectionState.DISCONNECTED
+            }
+            val loc = if (st.exitCountry.isNotBlank()) " (exit ${st.exitCountry}${if (st.exitIp.isNotBlank()) " · ${st.exitIp}" else ""})" else ""
+            return ProviderStatus(id, ps, mode, (st.detail + loc).ifBlank { "Local SOCKS5 127.0.0.1:${st.socksPort}" }, engine.title, if (st.running) "${engine.title}${loc}" else "None", st.error, System.currentTimeMillis())
+        }
+
+        override suspend fun connect(configurationId: String?): Result<ProviderStatus> =
+            multiEngine.start(engine, EngineOptions()).map { statusFrom(it) }
+
+        override suspend fun disconnect(): Result<ProviderStatus> =
+            multiEngine.stop(engine).map { ProviderStatus(id, ProviderConnectionState.DISCONNECTED, mode, "Disconnected", engine.title) }
+
+        override fun getStatus(): ProviderStatus = statusFrom(multiEngine.stateOf(engine))
+
+        override suspend fun getConfiguration(configurationId: String?): String = "Local SOCKS5 127.0.0.1:${engine.defaultSocksPort} (${engine.title})"
+
+        override suspend fun testConnection(configurationId: String?): Result<TestOutcome> = runCatching {
+            val t0 = SystemClock.elapsedRealtime()
+            Socket().use { it.connect(InetSocketAddress("127.0.0.1", engine.defaultSocksPort), 2000) }
+            TestOutcome(true, SystemClock.elapsedRealtime() - t0, "Local SOCKS listener on 127.0.0.1:${engine.defaultSocksPort} reachable")
         }
     }
 

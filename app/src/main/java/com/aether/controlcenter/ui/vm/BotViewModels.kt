@@ -133,6 +133,7 @@ class BotViewModel(graph: AppGraph, private val app: android.app.Application) : 
                 "TELEGRAM" -> "TELEGRAM_REPLY"
                 "DISCORD" -> "DISCORD_REPLY"
                 "YOUTUBE" -> "YOUTUBE_REPLY"
+                "TWITTER" -> "TWITTER_REPLY"
                 else -> { show("Unsupported platform"); return@launch }
             }
             graph.queueEngine.enqueueIncoming(
@@ -147,7 +148,7 @@ class BotViewModel(graph: AppGraph, private val app: android.app.Application) : 
                     targetExternalId = convo.externalChatId,
                     prompt = lastUser,
                     priority = 4,
-                    requireApproval = bot.requireApproval || bot.platform == "YOUTUBE"
+                    requireApproval = bot.requireApproval
                 )
             )
             show("Reply task enqueued in sequential queue (check Queue Management)")
