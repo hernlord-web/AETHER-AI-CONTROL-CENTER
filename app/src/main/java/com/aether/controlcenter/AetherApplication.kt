@@ -87,6 +87,7 @@ class AetherApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        runCatching { com.aether.controlcenter.engine.CrashDiagnosticsEngine(this).install() }
         graph = AppGraph(this)
         graph.initializeAsync()
     }

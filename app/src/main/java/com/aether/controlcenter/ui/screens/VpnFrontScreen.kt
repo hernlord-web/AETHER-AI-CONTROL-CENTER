@@ -148,6 +148,13 @@ fun VpnFrontScreen(vm: VpnFrontViewModel, onNavigate: (String) -> Unit = {}) {
             }
         }
 
+        item {
+            DashboardCard(title = "Dedicated Engine Hub — All Functions") {
+                Text("Every feature runs in its own separate engine class. Test, run or open any engine in one place.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                PrimaryButton(action(BC.dashOpenModels.copy(id = "btn_vpn_open_engines_hub")) { onNavigate("engines_hub") }, textOverride = "Open Engines Hub (All Engines)")
+            }
+        }
+
         // Engine selector tabs — Aether FIRST and default
         item {
             val tabs = listOf("Aether (Front)", "SHARD Pool", "Psiphon", "Lantern")

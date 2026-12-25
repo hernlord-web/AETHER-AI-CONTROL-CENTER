@@ -458,10 +458,18 @@ class ProxyEngine(
         return "https://t.me/socks?server=${URLEncoder.encode(parsed.host, "UTF-8")}&port=${parsed.port}"
     }
 
+    @Volatile private var webViewOverrideActive = false
+
     private suspend fun applyWebViewProxyIfNeeded() {
         val wantWebView = _state.value.appTotalProxy || (_state.value.mode == ProxySourceMode.INSIDE.name && currentUpstreamJavaProxy() != null)
         val port = if (wantWebView) runCatching { bridge.ensureStarted() }.getOrDefault(0) else 0
-        if (androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.PROXY_OVERRIDE)) {
+        // Never initialize WebView provider at startup just to clear an override that was never set.
+        if (port == 0 && !webViewOverrideActive) {
+            _state.value = _state.value.copy(webviewProxyApplied = false)
+            return
+        }
+        val supported = runCatching { androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.PROXY_OVERRIDE) }.getOrDefault(false)
+        if (supported) {
             withContext(Dispatchers.Main) {
                 runCatching {
                     val builder = androidx.webkit.ProxyConfig.Builder()
@@ -470,8 +478,10 @@ class ProxyEngine(
                     val exec = java.util.concurrent.Executor { r -> r.run() }
                     if (port > 0) {
                         androidx.webkit.ProxyController.getInstance().setProxyOverride(config, exec, Runnable {})
+                        webViewOverrideActive = true
                     } else {
                         androidx.webkit.ProxyController.getInstance().clearProxyOverride(exec, Runnable {})
+                        webViewOverrideActive = false
                     }
                     _state.value = _state.value.copy(webviewProxyApplied = port > 0)
                 }.onFailure { e ->

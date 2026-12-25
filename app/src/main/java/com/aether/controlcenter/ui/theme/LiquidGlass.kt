@@ -255,7 +255,7 @@ fun isRobolectricRuntime(): Boolean =
         android.os.Build.MODEL.orEmpty().contains("robolectric", ignoreCase = true)
 
 private const val GLASS_AGSL = """
-uniform float4 uSize;
+uniform float2 uSize;
 uniform float uRadius;
 uniform float4 uTint;
 uniform float4 uAccent;
@@ -337,13 +337,34 @@ half4 main(float2 p) {
 }
 """
 
-private val shaderCache = HashMap<String, RuntimeShader>()
+private val shaderCache = HashMap<String, RuntimeShader?>()
 private val paintCache = HashMap<String, android.graphics.Paint>()
 
+object LiquidGlassHealth {
+    val status = kotlinx.coroutines.flow.MutableStateFlow("Not compiled yet")
+    val usingFallback = kotlinx.coroutines.flow.MutableStateFlow(false)
+}
+
+internal fun compileGlassShaderOnceForTest(): RuntimeShader? = obtainGlassShader("UNIT_TEST", 0x19C6B3)
+
 private fun obtainGlassShader(style: String, accentHex: Int): RuntimeShader? {
-    if (Build.VERSION.SDK_INT < 33) return null
+    if (Build.VERSION.SDK_INT < 33) { LiquidGlassHealth.status.value = "API < 33 fallback"; LiquidGlassHealth.usingFallback.value = true; return null }
     val key = "$style-$accentHex"
-    return shaderCache.getOrPut(key) { RuntimeShader(GLASS_AGSL) }
+    synchronized(shaderCache) {
+        if (shaderCache.containsKey(key)) return shaderCache[key]
+        return try {
+            val rs = RuntimeShader(GLASS_AGSL)
+            shaderCache[key] = rs
+            LiquidGlassHealth.status.value = "AGSL shader compiled OK"
+            LiquidGlassHealth.usingFallback.value = false
+            rs
+        } catch (t: Throwable) {
+            shaderCache[key] = null
+            LiquidGlassHealth.status.value = "Shader fallback active: ${t.message?.lineSequence()?.firstOrNull()?.take(80)}"
+            LiquidGlassHealth.usingFallback.value = true
+            null
+        }
+    }
 }
 
 /**
@@ -402,25 +423,35 @@ fun Modifier.liquidGlass(
         if (Build.VERSION.SDK_INT >= 33) {
             val rs = obtainGlassShader(style, accentInt)
             if (rs != null) {
-                rs.setFloatUniform("uSize", size.width, size.height)
-                rs.setFloatUniform("uRadius", radiusPx)
-                rs.setFloatUniform("uTint", baseTint.red, baseTint.green, baseTint.blue, baseTint.alpha)
-                rs.setFloatUniform("uAccent", accent.red, accent.green, accent.blue, 1f)
-                rs.setFloatUniform("uLight", f.light)
-                rs.setFloatUniform("uDark", darkFlag)
-                rs.setFloatUniform("uOffset", f.offsetX * 0.35f, f.offsetY * 0.35f)
-                val key = "p$accentInt"
-                val ap = paintCache.getOrPut(key) { android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG) }
-                ap.shader = rs
-                val insetX = f.offsetX
-                val insetY = f.offsetY
-                drawIntoCanvas { canvas ->
-                    canvas.nativeCanvas.drawRoundRect(
-                        insetX + 1f, insetY + 1f, size.width - insetX - 1f, size.height - insetY - 1f,
-                        radiusPx, radiusPx, ap
-                    )
+                var drawn = false
+                try {
+                    rs.setFloatUniform("uSize", size.width, size.height)
+                    rs.setFloatUniform("uRadius", radiusPx)
+                    rs.setFloatUniform("uTint", baseTint.red, baseTint.green, baseTint.blue, baseTint.alpha)
+                    rs.setFloatUniform("uAccent", accent.red, accent.green, accent.blue, 1f)
+                    rs.setFloatUniform("uLight", f.light)
+                    rs.setFloatUniform("uDark", darkFlag)
+                    rs.setFloatUniform("uOffset", f.offsetX * 0.35f, f.offsetY * 0.35f)
+                    val key = "p$accentInt"
+                    val ap = synchronized(paintCache) { paintCache.getOrPut(key) { android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG) } }
+                    ap.shader = rs
+                    val insetX = f.offsetX
+                    val insetY = f.offsetY
+                    if (size.width > 4f && size.height > 4f) {
+                        drawIntoCanvas { canvas ->
+                            canvas.nativeCanvas.drawRoundRect(
+                                insetX + 1f, insetY + 1f, size.width - insetX - 1f, size.height - insetY - 1f,
+                                radiusPx, radiusPx, ap
+                            )
+                        }
+                        drawn = true
+                    }
+                } catch (t: Throwable) {
+                    LiquidGlassHealth.status.value = "Draw fallback active: ${t.message?.take(60)}"
+                    LiquidGlassHealth.usingFallback.value = true
+                    drawn = false
                 }
-                return@drawBehind
+                if (drawn) return@drawBehind
             }
         }
         // Fallback for API 26-32: gradient specular rim + tint

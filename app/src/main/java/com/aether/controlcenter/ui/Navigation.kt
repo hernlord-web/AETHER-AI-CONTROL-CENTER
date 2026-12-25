@@ -8,6 +8,7 @@ data class NavDestination(val route: String, val label: String, val icon: ImageV
 
 object NavDest {
     val VpnFront = NavDestination("vpn_front", "VPN & Aether", Icons.Default.Shield)
+    val EnginesHub = NavDestination("engines_hub", "Engines Hub (All Functions)", Icons.Default.Apps)
     val Dashboard = NavDestination("dashboard", "Dashboard", Icons.Default.Dashboard)
     val AiStudio = NavDestination("ai_studio", "AI Studio", Icons.Default.Psychology)
     val Bots = NavDestination("bots", "Bot Manager", Icons.Default.SmartToy)
@@ -31,7 +32,7 @@ object NavDest {
     val Admin = NavDestination("admin", "Admin Management", Icons.Default.AdminPanelSettings, true)
     val Notifications = NavDestination("notifications", "Notification History", Icons.Default.Notifications, true)
 
-    val main = listOf(VpnFront, Dashboard, AiStudio, Bots, Monitor, Connections, Knowledge, Network, Settings)
+    val main = listOf(VpnFront, EnginesHub, Dashboard, AiStudio, Bots, Monitor, Connections, Knowledge, Network, Settings)
     val secondary = listOf(ActiveSearch, Subscriptions, ApiProviders, AetherEngine, Models, References, Terminal, Workspace, Personas, Queue, Developer, Admin, Notifications)
     val all = main + secondary
 }

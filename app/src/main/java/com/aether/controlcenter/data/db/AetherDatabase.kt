@@ -78,11 +78,31 @@ CREATE TABLE IF NOT EXISTS `proactive_rules` (`id` TEXT NOT NULL, `name` TEXT NO
 CREATE TABLE IF NOT EXISTS `api_profiles` (`id` TEXT NOT NULL, `name` TEXT NOT NULL, `provider` TEXT NOT NULL DEFAULT 'OPENAI', `baseUrl` TEXT NOT NULL, `apiKeyCipher` TEXT NOT NULL DEFAULT '', `model` TEXT NOT NULL, `maxTokens` INTEGER NOT NULL DEFAULT 1024, `temperature` REAL NOT NULL DEFAULT 0.7, `isActive` INTEGER NOT NULL DEFAULT 0, `createdAt` INTEGER NOT NULL, PRIMARY KEY(`id`))
 """
 
-        fun build(context: Context): AetherDatabase =
-            Room.databaseBuilder(context.applicationContext, AetherDatabase::class.java, NAME)
+        fun build(context: Context): AetherDatabase {
+            val app = context.applicationContext
+            fun open(): AetherDatabase = Room.databaseBuilder(app, AetherDatabase::class.java, NAME)
                 .addMigrations(MIGRATION_1_2)
                 .setJournalMode(RoomDatabase.JournalMode.AUTOMATIC)
                 .fallbackToDestructiveMigrationOnDowngrade()
                 .build()
+            val first = open()
+            try {
+                // Preflight open forces Room schema validation/migration right now so we can recover safely.
+                first.openHelper.writableDatabase.version
+                return first
+            } catch (t: Throwable) {
+                runCatching { first.close() }
+                val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
+                val dbFile = app.getDatabasePath(NAME)
+                val backupDir = java.io.File(app.filesDir, "db_backups").apply { mkdirs() }
+                listOf("", "-wal", "-shm", "-journal").forEach { suffix ->
+                    val f = java.io.File(dbFile.absolutePath + suffix)
+                    if (f.exists()) runCatching { f.renameTo(java.io.File(backupDir, NAME + suffix + ".backup-$stamp")) }
+                }
+                java.io.File(app.filesDir, "diagnostics").apply { mkdirs() }.resolve("db_recovery.txt")
+                    .writeText("DB open/migration failed at $stamp: ${t.stackTraceToString()}\nOld DB files moved to ${backupDir.absolutePath}")
+                return open().also { fresh -> runCatching { fresh.openHelper.writableDatabase } }
+            }
+        }
     }
 }

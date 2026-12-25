@@ -181,6 +181,10 @@ private fun AetherRoot(settingsVm: SettingsAdminViewModel) {
                     navController = navController,
                     startDestination = NavDest.VpnFront.route
                 ) {
+                    composable("engines_hub") {
+                        val vm: EnginesHubViewModel = graphViewModel { g, _ -> EnginesHubViewModel(g) }
+                        EnginesHubScreen(vm, onNavigate = ::navigateTab)
+                    }
                     composable("vpn_front") {
                         val vm: VpnFrontViewModel = graphViewModel { g, _ -> VpnFrontViewModel(g) }
                         VpnFrontScreen(vm, onNavigate = ::navigateTab)
