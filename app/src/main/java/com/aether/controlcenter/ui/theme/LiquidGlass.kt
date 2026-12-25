@@ -243,7 +243,7 @@ fun softLensStretch(value: Double, target: Double, maxLimit: Double): Double {
 
 data class LiquidGlassConfig(
     val enabled: Boolean = true,
-    val style: String = "CYBER", // CLEAR, FROSTED, CYBER
+    val style: String = "JELLY", // JELLY, CLEAR, FROSTED, CYBER
     val accent: Color = AetherPrimary
 )
 
@@ -408,6 +408,7 @@ fun Modifier.liquidGlass(
     }
 
     val tintAlpha = when (style) {
+        "JELLY" -> if (strong) 0.64f else 0.44f
         "CLEAR" -> if (strong) 0.42f else 0.24f
         "FROSTED" -> if (strong) 0.74f else 0.56f
         else -> if (strong) 0.58f else 0.38f // CYBER
@@ -439,10 +440,20 @@ fun Modifier.liquidGlass(
                     val insetY = f.offsetY
                     if (size.width > 4f && size.height > 4f) {
                         drawIntoCanvas { canvas ->
-                            canvas.nativeCanvas.drawRoundRect(
-                                insetX + 1f, insetY + 1f, size.width - insetX - 1f, size.height - insetY - 1f,
-                                radiusPx, radiusPx, ap
-                            )
+                            val nc = canvas.nativeCanvas
+                            if (style == "JELLY") {
+                                val sx = f.scaleX.coerceIn(0.82f, 1.22f)
+                                val sy = f.scaleY.coerceIn(0.82f, 1.22f)
+                                nc.save()
+                                nc.scale(sx, sy, size.width / 2f, size.height / 2f)
+                                nc.drawRoundRect(insetX + 1f, insetY + 1f, size.width - insetX - 1f, size.height - insetY - 1f, radiusPx, radiusPx, ap)
+                                nc.restore()
+                            } else {
+                                nc.drawRoundRect(
+                                    insetX + 1f, insetY + 1f, size.width - insetX - 1f, size.height - insetY - 1f,
+                                    radiusPx, radiusPx, ap
+                                )
+                            }
                         }
                         drawn = true
                     }

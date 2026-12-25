@@ -21,16 +21,20 @@ import com.aether.controlcenter.ui.ButtonContract
 import com.aether.controlcenter.ui.theme.LocalExtendedColors
 import com.aether.controlcenter.ui.theme.LocalLiquidGlass
 import com.aether.controlcenter.ui.theme.liquidGlass
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import com.aether.controlcenter.ui.theme.rememberJellyButton
 import androidx.compose.material3.Button as M3Button
 import androidx.compose.material3.OutlinedButton as M3OutlinedButton
 import androidx.compose.material3.IconButton as M3IconButton
 
 @Composable
 fun PrimaryButton(action: ActionSpec, modifier: Modifier = Modifier, textOverride: String? = null) {
+    val (jellyMod, jSource) = rememberJellyButton(enabled = action.enabled && !action.loading)
     M3Button(
         onClick = { action.invoke() },
         enabled = action.enabled && !action.loading,
-        modifier = modifier.liquidGlass(14.dp, MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.primary, interactive = true).testTag(action.contract.id),
+        interactionSource = jSource,
+        modifier = modifier.then(jellyMod).liquidGlass(14.dp, MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.primary, interactive = true).testTag(action.contract.id),
         shape = RoundedCornerShape(14.dp),
         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary.copy(alpha = if (LocalLiquidGlass.current.enabled) 0.82f else 1f)),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)
@@ -48,10 +52,12 @@ fun PrimaryButton(action: ActionSpec, modifier: Modifier = Modifier, textOverrid
 
 @Composable
 fun SecondaryButton(action: ActionSpec, modifier: Modifier = Modifier, textOverride: String? = null) {
+    val (jellyMod, jSource) = rememberJellyButton(enabled = action.enabled && !action.loading)
     M3OutlinedButton(
         onClick = { action.invoke() },
         enabled = action.enabled && !action.loading,
-        modifier = modifier.liquidGlass(14.dp, MaterialTheme.colorScheme.surface, MaterialTheme.colorScheme.secondary, interactive = true).testTag(action.contract.id),
+        interactionSource = jSource,
+        modifier = modifier.then(jellyMod).liquidGlass(14.dp, MaterialTheme.colorScheme.surface, MaterialTheme.colorScheme.secondary, interactive = true).testTag(action.contract.id),
         shape = RoundedCornerShape(14.dp),
         colors = androidx.compose.material3.ButtonDefaults.outlinedButtonColors(containerColor = MaterialTheme.colorScheme.surface.copy(alpha = if (LocalLiquidGlass.current.enabled) 0.36f else 1f)),
         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 9.dp)
@@ -69,10 +75,12 @@ fun SecondaryButton(action: ActionSpec, modifier: Modifier = Modifier, textOverr
 
 @Composable
 fun DangerButton(action: ActionSpec, modifier: Modifier = Modifier, textOverride: String? = null) {
+    val (jellyMod, jSource) = rememberJellyButton(enabled = action.enabled && !action.loading)
     M3Button(
         onClick = { action.invoke() },
         enabled = action.enabled && !action.loading,
-        modifier = modifier.liquidGlass(14.dp, MaterialTheme.colorScheme.errorContainer, MaterialTheme.colorScheme.error, interactive = true).testTag(action.contract.id),
+        interactionSource = jSource,
+        modifier = modifier.then(jellyMod).liquidGlass(14.dp, MaterialTheme.colorScheme.errorContainer, MaterialTheme.colorScheme.error, interactive = true).testTag(action.contract.id),
         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error.copy(alpha = if (LocalLiquidGlass.current.enabled) 0.85f else 1f), contentColor = MaterialTheme.colorScheme.onError),
         shape = RoundedCornerShape(12.dp)
     ) {
@@ -84,10 +92,12 @@ fun DangerButton(action: ActionSpec, modifier: Modifier = Modifier, textOverride
 
 @Composable
 fun IconButton(action: ActionSpec, modifier: Modifier = Modifier, contentDescription: String? = null) {
+    val (jellyMod, jSource) = rememberJellyButton(enabled = action.enabled && !action.loading)
     M3IconButton(
         onClick = { action.invoke() },
         enabled = action.enabled && !action.loading,
-        modifier = modifier.testTag(action.contract.id)
+        interactionSource = jSource,
+        modifier = modifier.then(jellyMod).testTag(action.contract.id)
     ) {
         if (action.loading) CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
         else Icon(action.contract.icon, contentDescription = contentDescription ?: action.contract.label, tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -96,7 +106,8 @@ fun IconButton(action: ActionSpec, modifier: Modifier = Modifier, contentDescrip
 
 @Composable
 fun TextActionButton(action: ActionSpec, modifier: Modifier = Modifier, textOverride: String? = null) {
-    TextButton(onClick = { action.invoke() }, enabled = action.enabled && !action.loading, modifier = modifier.testTag(action.contract.id)) {
+    val (jellyMod, jSource) = rememberJellyButton(enabled = action.enabled && !action.loading)
+    TextButton(onClick = { action.invoke() }, enabled = action.enabled && !action.loading, interactionSource = jSource, modifier = modifier.then(jellyMod).testTag(action.contract.id)) {
         Icon(action.contract.icon, contentDescription = null, modifier = Modifier.size(16.dp))
         Spacer(Modifier.width(4.dp))
         Text(textOverride ?: action.contract.label, style = MaterialTheme.typography.labelMedium)

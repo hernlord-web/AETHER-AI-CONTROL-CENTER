@@ -210,7 +210,7 @@ class MultiEngineManager(private val context: Context) {
                                 if (t == "masque_h2" || t == "h2") args.add("--h2")
                             }
                         }
-                        args.addAll(listOf("--scan", "balanced", "--bind", "127.0.0.1:$port",
+                        args.addAll(listOf("--scan", "turbo", "--bind", "127.0.0.1:$port",
                             "--config", File(workDir, "aether-wg.toml").absolutePath,
                             "--masque-config", File(workDir, "aether-masque.toml").absolutePath))
                         if (options.peer.isNotBlank()) args.addAll(listOf("--peer", options.peer.trim()))
@@ -219,7 +219,7 @@ class MultiEngineManager(private val context: Context) {
                             args.addAll(listOf("--upstream", up))
                             log(engine, "Chaining Aether upstream via $up")
                         }
-                        log(engine, "Starting Aether core transport=$t port=$port (endpoint scan may take 30-90s)")
+                        log(engine, "Starting Aether core transport=$t port=$port (turbo endpoint scan)")
                     }
 
                     EngineId.PSIPHON -> {
@@ -438,28 +438,57 @@ class MultiEngineManager(private val context: Context) {
         Unit
     }
 
-    /** Connect engine then attach Android system TUN (AetherVpnService) to its verified local SOCKS port. */
-    suspend fun startWithSystemVpn(engine: EngineId, options: EngineOptions, dns1: String = "1.1.1.1", dns2: String = "1.0.0.1"): Result<EngineUiState> {
+    private var vpnEngineJob: Job? = null
+
+    /**
+     * Starts a REAL Android System VPN immediately, then warms up the selected engine in background.
+     *
+     * Why this was broken before: the old code awaited full HTTPS verification of the native core
+     * (up to 150 seconds of WARP endpoint scanning) BEFORE calling builder.establish(), so Android
+     * never showed a VPN connection or it timed out. Now the TUN interface and hev-socks5-tunnel
+     * start right away; hev-socks5-tunnel forwards to 127.0.0.1:socksPort as soon as the engine's
+     * local SOCKS listener binds (turbo scan).
+     */
+    suspend fun startWithSystemVpn(engine: EngineId, options: EngineOptions, dns1: String = "1.1.1.1", dns2: String = "1.0.0.1"): Result<EngineUiState> = withContext(Dispatchers.IO) {
         val prep = android.net.VpnService.prepare(context)
-        if (prep != null) return Result.failure(VpnPermissionRequiredException())
+        if (prep != null) return@withContext Result.failure(VpnPermissionRequiredException())
         AetherVpnService.stopService(context)
-        val r = start(engine, options)
-        if (r.isFailure) return r
-        val port = stateOf(engine).socksPort
+        delay(250)
+        val port = engine.defaultSocksPort
+
+        vpnEngineJob?.cancel()
+        val deferred = scope.async {
+            runCatching { start(engine, options) }
+        }
+        vpnEngineJob = deferred
+
         AetherVpnService.startService(context, engine.title, "", dns1, dns2, port)
-        val vpnState = withTimeoutOrNull(20_000L) {
+        val vpnState = withTimeoutOrNull(25_000L) {
             AetherVpnService.state.first { it.connected || it.error != null }
         }
         if (vpnState?.connected != true) {
             AetherVpnService.stopService(context)
-            stop(engine)
-            return Result.failure(IllegalStateException(vpnState?.error ?: "Android TUN interface failed to start"))
+            deferred.cancel()
+            runCatching { stop(engine) }
+            return@withContext Result.failure(IllegalStateException(vpnState?.error ?: "Android VPN interface failed to establish"))
         }
-        return Result.success(stateOf(engine).copy(detail = stateOf(engine).detail + " + System VPN (TUN)"))
+
+        update(engine) { it.copy(detail = "System VPN connected • ${engine.title} tunnel warming up…") }
+        // Background observer updates UI detail once engine finishes end-to-end verification.
+        scope.launch {
+            val res = deferred.await()
+            if (AetherVpnService.state.value.connected) {
+                res.onSuccess { st -> update(engine) { it.copy(detail = "System VPN (TUN) active via ${engine.title} • ${it.socksPort}") } }
+                    .onFailure { e -> log(engine, "VPN is on but ${engine.title} core reported: ${e.message}") }
+            }
+        }
+        Result.success(stateOf(engine).copy(running = true, detail = "System VPN (TUN) active via ${engine.title}"))
     }
 
     suspend fun stopSystemVpn(engine: EngineId): Result<Unit> {
         AetherVpnService.stopService(context)
+        vpnEngineJob?.cancel()
+        vpnEngineJob = null
         return stop(engine)
     }
 }

@@ -78,7 +78,7 @@ private fun normalizeBrowserUrl(raw: String): String {
     if (t.isBlank()) return "https://www.bing.com"
     if (t.startsWith("http://") || t.startsWith("https://") || t.startsWith("about:") || t.startsWith("data:")) return t
     return if (!t.contains(' ') && t.contains('.')) "https://$t"
-    else "https://html.duckduckgo.com/?q=${URLEncoder.encode(t, "UTF-8")}"
+    else "https://www.bing.com/search?q=${URLEncoder.encode(t, "UTF-8")}"
 }
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -128,6 +128,11 @@ fun WebMonitorScreen(vm: MonitorViewModel) {
             settings.useWideViewPort = true
             settings.builtInZoomControls = true
             settings.displayZoomControls = false
+            settings.javaScriptCanOpenWindowsAutomatically = true
+            settings.mediaPlaybackRequiresUserGesture = true
+            // Standard Chrome UA instead of Android WebView '; wv)' UA — search engines (Bing/DuckDuckGo/Brave)
+            // block or serve bot challenges to the default WebView UA.
+            settings.userAgentString = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
             settings.allowFileAccess = true
             settings.allowContentAccess = true
             @Suppress("DEPRECATION")
@@ -149,6 +154,28 @@ fun WebMonitorScreen(vm: MonitorViewModel) {
                     view?.evaluateJavascript(bridgeJs) {}
                     view?.evaluateJavascript("window.__aether && window.__aether.enable(true);", null)
                 }
+            }
+        }
+        webView.webViewClient = object : WebViewClient() {
+            override fun onPageStarted(view: WebView?, u: String?, favicon: android.graphics.Bitmap?) {
+                if (u != null) { currentUrl = u; urlText = u }
+                progress = 15
+            }
+            override fun onPageFinished(view: WebView?, u: String?) {
+                if (u != null) { currentUrl = u; urlText = u }
+                progress = 100
+                if (currentSelectMode.value) {
+                    view?.evaluateJavascript(bridgeJs) {}
+                    view?.evaluateJavascript("window.__aether && window.__aether.enable(true);", null)
+                }
+            }
+            override fun onRenderProcessGone(view: WebView?, detail: android.webkit.RenderProcessGoneDetail?): Boolean {
+                // Prevent whole-app crash if WebView renderer is OOM-killed while a large GGUF model is loaded.
+                return try {
+                    (view?.parent as? ViewGroup)?.removeView(view)
+                    view?.destroy()
+                    true
+                } catch (_: Exception) { true }
             }
         }
         webView.webChromeClient = object : WebChromeClient() {
@@ -395,7 +422,7 @@ fun WebMonitorScreen(vm: MonitorViewModel) {
                                     selected = desktopMode,
                                     onClick = {
                                         desktopMode = !desktopMode
-                                        webView.settings.userAgentString = if (desktopMode) "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36" else null
+                                        webView.settings.userAgentString = if (desktopMode) "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" else "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
                                         webView.reload()
                                     },
                                     label = { Text("Desktop", style = MaterialTheme.typography.labelSmall) }

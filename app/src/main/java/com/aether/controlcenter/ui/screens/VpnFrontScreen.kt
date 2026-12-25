@@ -34,6 +34,7 @@ import com.aether.controlcenter.ui.theme.AetherPrimary
 import com.aether.controlcenter.ui.theme.LocalExtendedColors
 import com.aether.controlcenter.ui.theme.LocalLiquidGlass
 import com.aether.controlcenter.ui.vm.VpnFrontViewModel
+import androidx.compose.ui.text.style.TextAlign
 
 @Composable
 fun VpnFrontScreen(vm: VpnFrontViewModel, onNavigate: (String) -> Unit = {}) {
@@ -63,6 +64,9 @@ fun VpnFrontScreen(vm: VpnFrontViewModel, onNavigate: (String) -> Unit = {}) {
     LaunchedEffect(Unit) {
         if (vm.ipInfo.value.checkedAt == 0L && !com.aether.controlcenter.ui.theme.isRobolectricRuntime()) vm.checkIp(force = true)
     }
+    val connectionMode by vm.connectionMode.collectAsState()
+    val selectedEngine by vm.selectedEngine.collectAsState()
+    val anyEngineRunning = engineStates.values.any { it.running || it.starting }
 
     // Keep globe auto-centered on country when a fresh IP result arrives
     var centerToken by remember { mutableStateOf(0) }
@@ -78,6 +82,71 @@ fun VpnFrontScreen(vm: VpnFrontViewModel, onNavigate: (String) -> Unit = {}) {
         contentPadding = PaddingValues(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        // Front-and-center simple VPN control: System VPN by default, Proxy only by explicit choice.
+        item {
+            DashboardCard(
+                title = null,
+                modifier = Modifier.testTag("vpn_simple_power_card")
+            ) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("AETHER VPN", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.ExtraBold, color = MaterialTheme.colorScheme.primary)
+                    StatusBadge(
+                        when {
+                            vpnState.connected -> "VPN CONNECTED"
+                            vpnState.connecting -> "STARTING VPN…"
+                            anyEngineRunning -> "PROXY ON"
+                            else -> "DISCONNECTED"
+                        },
+                        if (vpnState.connected) ext.success else if (vpnState.connecting || anyEngineRunning) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                JellyPowerButton(
+                    isOn = vpnState.connected || (connectionMode == "PROXY" && anyEngineRunning),
+                    busy = vpnState.connecting || busyEngine != null,
+                    onClick = { vm.toggleMainPower() }
+                )
+                Text(
+                    when {
+                        vpnState.connected -> "Protected by Android System VPN • tap button to disconnect"
+                        connectionMode == "PROXY" && anyEngineRunning -> "Proxy Only active — System VPN is OFF"
+                        vpnState.error != null -> "VPN error: ${vpnState.error}"
+                        else -> if (connectionMode == "VPN") "Tap to start System VPN (recommended)" else "Proxy Only selected — apps route via local SOCKS5"
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    textAlign = TextAlign.Center,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                // Mode selector: VPN first & default, Proxy only when user explicitly chooses it
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = connectionMode == "VPN",
+                        onClick = { vm.setConnectionMode("VPN") },
+                        label = { Text("System VPN", fontWeight = FontWeight.Bold) },
+                        modifier = Modifier.weight(1f).testTag("mode_system_vpn")
+                    )
+                    FilterChip(
+                        selected = connectionMode == "PROXY",
+                        onClick = { vm.setConnectionMode("PROXY") },
+                        label = { Text("Proxy Only") },
+                        modifier = Modifier.weight(1f).testTag("mode_proxy_only")
+                    )
+                }
+                Text("Engine:", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    EngineId.entries.forEach { eng ->
+                        FilterChip(
+                            selected = selectedEngine == eng,
+                            onClick = { vm.setSelectedEngine(eng) },
+                            label = { Text(eng.title) },
+                            modifier = Modifier.testTag("simple_engine_${eng.name}")
+                        )
+                    }
+                }
+            }
+        }
+
         // Whalepunk globe + IP country card
         item {
             Box(
@@ -241,8 +310,8 @@ fun VpnFrontScreen(vm: VpnFrontViewModel, onNavigate: (String) -> Unit = {}) {
                 }
 
                 FlowRowCompact {
-                    PrimaryButton(action(BC.vpnFrontConnectVpn.forItem(engine.key), loading = isBusy) { vm.connectVpn(engine) }, textOverride = "System VPN")
-                    SecondaryButton(action(BC.vpnFrontConnectProxy.forItem(engine.key), enabled = !isBusy, loading = isBusy) { vm.connectProxy(engine) }, textOverride = "Proxy Only")
+                    PrimaryButton(action(BC.vpnFrontConnectVpn.forItem(engine.key), loading = isBusy) { vm.setConnectionMode("VPN"); vm.setSelectedEngine(engine); vm.connectVpn(engine) }, textOverride = "System VPN")
+                    SecondaryButton(action(BC.vpnFrontConnectProxy.forItem(engine.key), enabled = !isBusy, loading = isBusy) { vm.setConnectionMode("PROXY"); vm.setSelectedEngine(engine); vm.connectProxy(engine) }, textOverride = "Proxy Only")
                     DangerButton(action(BC.vpnFrontStop.forItem(engine.key), enabled = st.running || st.starting || vpnState.connected) { vm.stopEngine(engine) }, textOverride = "Stop")
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {

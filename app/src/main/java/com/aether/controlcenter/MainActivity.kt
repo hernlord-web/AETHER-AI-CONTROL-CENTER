@@ -47,7 +47,8 @@ class MainActivity : ComponentActivity() {
             val themeFontScale by vm.themeFontScale.collectAsState()
             val liquidGlass by vm.liquidGlassEnabled.collectAsState()
             val glassStyle by vm.glassStyle.collectAsState()
-            AetherTheme(themeMode = themeMode, accentColorHex = themeAccent, fontScale = themeFontScale, liquidGlass = liquidGlass, glassStyle = glassStyle) {
+            val themePalette by vm.themePalette.collectAsState()
+            AetherTheme(themeMode = themeMode, accentColorHex = themeAccent, fontScale = themeFontScale, liquidGlass = liquidGlass, glassStyle = glassStyle, paletteKey = themePalette) {
                 AetherRoot(vm)
             }
         }

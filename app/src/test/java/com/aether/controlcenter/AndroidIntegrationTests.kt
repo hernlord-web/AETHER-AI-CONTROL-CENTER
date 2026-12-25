@@ -253,7 +253,7 @@ class QueueEngineIntegrationTest {
         val ke = KnowledgeEngine(app, db)
         val li = LinkIntelligence(ke)
         val nc = NotificationCenter(app, db)
-        val qe = QueueEngine(db, fake, ke, li, nc, zt) { error("BotManager must not be called in test path") }
+        val qe = QueueEngine(db, fake, ke, li, nc, zt, botManagerProvider = { error("BotManager must not be called in test path") })
         zt.initialize()
         return qe
     }

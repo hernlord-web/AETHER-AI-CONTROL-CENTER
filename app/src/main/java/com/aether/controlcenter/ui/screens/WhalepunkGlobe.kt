@@ -44,12 +44,17 @@ private fun pointInPoly(lon: Double, lat: Double, poly: List<Pair<Double, Double
     return inside
 }
 
-private data class SphereDot(val x: Float, val y: Float, val z: Float, val land: Boolean, val city: Boolean = false)
+private data class SphereDot(val lat: Double, val lon: Double)
+
+internal fun computeLandDotsForTest(): Int = LAND_DOTS.size
 
 private val LAND_DOTS: List<SphereDot> by lazy {
     val out = ArrayList<SphereDot>(2600)
-    // Deterministic Fibonacci lattice for stippled cartography dots
-    val n = 5200
+    // Deterministic Fibonacci lattice. Note: projectLatLon maps (lat, lon) to
+    // x = cos(lat)*sin(lon), y = -sin(lat), z = cos(lat)*cos(lon).
+    // For a lattice point (xx = cos(theta)*r, zz = sin(theta)*r), lon = atan2(xx, zz)
+    // gives sin(lon)=xx/r and cos(lon)=zz/r — so dots and marker share ONE projection.
+    val n = 14000
     val golden = Math.PI * (3.0 - sqrt(5.0))
     for (i in 0 until n) {
         val yy = 1.0 - (2.0 * i + 1.0) / n
@@ -58,18 +63,19 @@ private val LAND_DOTS: List<SphereDot> by lazy {
         val xx = cos(theta) * r
         val zz = sin(theta) * r
         val lat = Math.toDegrees(asin(yy))
-        var lon = Math.toDegrees(atan2(zz, xx))
+        var lon = Math.toDegrees(atan2(xx, zz))
         if (lon > 180.0) lon -= 360.0
         if (lon < -180.0) lon += 360.0
-        val land = LAND_POLYGONS.any { poly -> pointInPoly(lon, lat, poly) }
-        if (land) out.add(SphereDot(xx.toFloat(), yy.toFloat(), zz.toFloat(), true))
+        if (LAND_POLYGONS.any { poly -> pointInPoly(lon, lat, poly) }) {
+            out.add(SphereDot(lat, lon))
+        }
     }
     out
 }
 
-private data class Vec3(val x: Float, val y: Float, val z: Float)
+internal data class Vec3(val x: Float, val y: Float, val z: Float)
 
-private fun projectLatLon(latDeg: Double, lonDeg: Double, yawDeg: Double, pitchDeg: Double): Vec3 {
+internal fun projectLatLon(latDeg: Double, lonDeg: Double, yawDeg: Double, pitchDeg: Double): Vec3 {
     val lat = Math.toRadians(latDeg)
     val lon = Math.toRadians(lonDeg)
     // Initial position on sphere (x right, y down, z toward viewer)
@@ -103,13 +109,13 @@ fun WhalepunkGlobe(
 ) {
     // Yaw starts centered roughly on user's longitude; auto-drifts westward slowly
     var yaw by remember { mutableFloatStateOf((-longitude).toFloat()) }
-    var pitch by remember { mutableFloatStateOf(latitude.toFloat().coerceIn(-45f, 45f)) }
+    var pitch by remember { mutableFloatStateOf((-latitude).toFloat().coerceIn(-55f, 55f)) }
     var velocityYaw by remember { mutableFloatStateOf(0f) }
     var dragging by remember { mutableStateOf(false) }
     var pulse by remember { mutableFloatStateOf(0f) }
-    LaunchedEffect(centerToken) {
-        yaw = (-longitude).toFloat()
-        pitch = latitude.coerceIn(-50.0, 50.0).toFloat()
+    LaunchedEffect(centerToken, latitude, longitude) {
+        yaw = ((-longitude) % 360.0).toFloat()
+        pitch = (-latitude).coerceIn(-55.0, 55.0).toFloat()
         velocityYaw = 0f
     }
 
@@ -232,24 +238,19 @@ fun WhalepunkGlobe(
                 }
             }
 
-            // Land stippling dots (front hemisphere bright verdigris/brass, back hemisphere ghosted)
+            // Land stippling dots projected with EXACT same projection as IP marker & graticule
             for (d in LAND_DOTS) {
-                // Convert raw unit sphere point (x, y, z) using same yaw/pitch rotation
-                val yr = Math.toRadians(yaw.toDouble())
-                val x1 = (d.x * cos(yr) + d.z * sin(yr)).toFloat()
-                val z1 = (-d.x * sin(yr) + d.z * cos(yr)).toFloat()
-                val pr = Math.toRadians(pitch.toDouble())
-                val y2 = (d.y * cos(pr) - z1 * sin(pr)).toFloat()
-                val z2 = (d.y * sin(pr) + z1 * cos(pr)).toFloat()
-                val px = cx + x1 * radius
-                val py = cy + y2 * radius
-                if (z2 >= -0.05f) {
-                    val alpha = (0.35f + 0.65f * z2.coerceIn(0f, 1f))
-                    val col = if (d.land) verdigris.copy(alpha = alpha * 0.9f) else darkBrass.copy(alpha = alpha * 0.25f)
-                    val dotR = if (d.land) (1.05f + z2 * 1.05f) else 0.9f
+                val p3 = projectLatLon(d.lat, d.lon, yaw.toDouble(), pitch.toDouble())
+                val px = cx + p3.x * radius
+                val py = cy + p3.y * radius
+                if (p3.z >= -0.05f) {
+                    val alpha = (0.40f + 0.60f * p3.z.coerceIn(0f, 1f))
+                    // Cyberpunk Dishonored: neon verdigris/cyan land on abyssal dark sphere with amber highlights
+                    val col = if (p3.z > 0.72f) Color(0xFF4EE6C5).copy(alpha = alpha * 0.92f) else verdigris.copy(alpha = alpha * 0.88f)
+                    val dotR = 1.0f + p3.z * 1.25f
                     drawCircle(color = col, radius = dotR, center = Offset(px, py))
                 } else {
-                    drawCircle(color = Color(0xFF244A4E).copy(alpha = 0.14f), radius = 0.85f, center = Offset(px, py))
+                    drawCircle(color = Color(0xFF244A4E).copy(alpha = 0.12f), radius = 0.8f, center = Offset(px, py))
                 }
             }
 

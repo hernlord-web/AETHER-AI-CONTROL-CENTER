@@ -45,6 +45,7 @@ class AppGraph(private val app: Application) {
     val cacheEngine: com.aether.controlcenter.util.CacheEngine by lazy { com.aether.controlcenter.util.CacheEngine(app) }
     val subscriptionService: SubscriptionService by lazy { SubscriptionService(app, db, zeroTrust, proxyProvider = { proxyEngine.effectiveProxy() }) }
     val subHunter: com.aether.controlcenter.network.SubscriptionHunterEngine by lazy { com.aether.controlcenter.network.SubscriptionHunterEngine(app, webSearch, subscriptionService, cacheEngine) { proxyEngine.effectiveProxy() } }
+    val decisionEngine: com.aether.controlcenter.ai.DecisionEngine by lazy { com.aether.controlcenter.ai.DecisionEngine(app, db, modelManager, aiEngine) }
     val webSearch: WebSearchService by lazy { WebSearchService(proxyProvider = { proxyEngine.effectiveProxy() }) }
     val remoteLlm: RemoteLlmClient by lazy { RemoteLlmClient { proxyEngine.effectiveProxy() } }
     val llmCompletion: LlmCompletionService by lazy { LlmCompletionService(app, db, aiEngine, modelManager, webSearch, remoteLlm) }
@@ -62,7 +63,7 @@ class AppGraph(private val app: Application) {
     val proactiveService: ProactiveService by lazy { ProactiveService(db, botManager, llmCompletion, queueEngine, notificationCenter, zeroTrust) }
 
     init {
-        queueEngine = QueueEngine(db, aiEngine, knowledgeEngine, linkIntelligence, notificationCenter, zeroTrust, llmCompletionProvider = { llmCompletion }, botManagerProvider = { botManager })
+        queueEngine = QueueEngine(db, aiEngine, knowledgeEngine, linkIntelligence, notificationCenter, zeroTrust, llmCompletionProvider = { llmCompletion }, botManagerProvider = { botManager }, decisionTriageProvider = { prompt -> if (com.aether.controlcenter.ai.DecisionSettings.autoTriageEnabled(app)) decisionEngine.triageIncoming(prompt) else null })
         botManager = BotManager(app, db, zeroTrust, notificationCenter, { proxyEngine.effectiveProxy() }) { task ->
             queueEngine.enqueueIncoming(task)
         }

@@ -34,6 +34,7 @@ class AetherVpnService : VpnService() {
     private var tunFd: ParcelFileDescriptor? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var statsJob: Job? = null
+    private var connectJob: Job? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -47,7 +48,8 @@ class AetherVpnService : VpnService() {
                 val dns1 = intent.getStringExtra(EXTRA_DNS1) ?: "1.1.1.1"
                 val dns2 = intent.getStringExtra(EXTRA_DNS2) ?: "1.0.0.1"
                 val socksPort = intent.getIntExtra(EXTRA_SOCKS_PORT, 10808)
-                serviceScope.launch {
+                if (connectJob?.isActive == true || tunFd != null) return START_STICKY
+                connectJob = serviceScope.launch {
                     runCatching { establishTunnel(serverName, serverIpv4, dns1, dns2, socksPort) }
                         .onFailure { e ->
                             _state.value = VpnUiState(error = e.message ?: "VPN failed")
@@ -168,6 +170,14 @@ class AetherVpnService : VpnService() {
     }
 
     private fun startAsForeground(text: String) {
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+                if (nm.getNotificationChannel("network") == null) {
+                    nm.createNotificationChannel(android.app.NotificationChannel("network", "AETHER Network & VPN", android.app.NotificationManager.IMPORTANCE_LOW))
+                }
+            }
+        }
         val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         val n: Notification = NotificationCompat.Builder(this, "network")
             .setSmallIcon(com.aether.controlcenter.R.drawable.ic_launcher_foreground)

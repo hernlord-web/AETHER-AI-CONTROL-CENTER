@@ -145,6 +145,42 @@ class ModelLibraryViewModel(graph: AppGraph) : BaseVm(graph) {
         }
     }
 
+    fun importMultiple(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            _busy.value = true; _progress.value = 0f
+            try {
+                val r = graph.modelManager.importMultipleFromUris(uris) { p -> _progress.value = p }
+                r.onSuccess { show("Imported ${it.displayName} (${it.quantization}, ${it.sizeBytes / 1048576} MB)") }
+                    .onFailure { reportError("Import GGUF failed", it) }
+            } finally { _busy.value = false; _progress.value = null }
+        }
+    }
+
+    fun downloadPreset(preset: com.aether.controlcenter.ai.ModelPreset) {
+        if (_busy.value) return
+        viewModelScope.launch {
+            _busy.value = true; _progress.value = 0f
+            try {
+                val r = graph.modelManager.downloadFromUrl(preset.url, preset.fileName, preset, graph.proxyEngine.effectiveProxy()) { p -> _progress.value = p }
+                r.onSuccess { show("Downloaded ${it.displayName} • tap Load to use") }
+                    .onFailure { reportError("Model download failed", it) }
+            } finally { _busy.value = false; _progress.value = null }
+        }
+    }
+
+    fun downloadUrl(url: String) {
+        if (_busy.value || url.isBlank()) return
+        viewModelScope.launch {
+            _busy.value = true; _progress.value = 0f
+            try {
+                val r = graph.modelManager.downloadFromUrl(url.trim(), null, null, graph.proxyEngine.effectiveProxy()) { p -> _progress.value = p }
+                r.onSuccess { show("Downloaded & validated ${it.displayName}") }
+                    .onFailure { reportError("GGUF URL download failed", it) }
+            } finally { _busy.value = false; _progress.value = null }
+        }
+    }
+
     fun importPath(path: String) {
         viewModelScope.launch {
             _busy.value = true

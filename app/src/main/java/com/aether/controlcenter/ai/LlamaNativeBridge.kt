@@ -21,6 +21,7 @@ object LlamaNativeBridge {
     private external fun nativeProcessSystemPrompt(systemPrompt: String): Int
     private external fun nativeProcessUserPrompt(userPrompt: String, predictLength: Int): Int
     private external fun nativeGenerateNextToken(): String?
+    private external fun nativeScoreChoices(systemPrompt: String, userPrompt: String, choices: Array<String>, biases: FloatArray?): FloatArray?
     private external fun nativeResetConversation()
     private external fun nativeUnload()
     private external fun nativeShutdown()
@@ -33,6 +34,7 @@ object LlamaNativeBridge {
     fun processSystemPromptNative(prompt: String): Int { ensureLoaded(); return nativeProcessSystemPrompt(prompt) }
     fun processUserPromptNative(prompt: String, predict: Int): Int { ensureLoaded(); return nativeProcessUserPrompt(prompt, predict) }
     fun nextTokenNative(): String? { ensureLoaded(); return nativeGenerateNextToken() }
+    fun scoreChoicesNative(systemPrompt: String, userPrompt: String, choices: Array<String>, biases: FloatArray?): FloatArray? { ensureLoaded(); return nativeScoreChoices(systemPrompt, userPrompt, choices, biases) }
     fun resetConversationNative() { ensureLoaded(); nativeResetConversation() }
     fun unloadNative() { ensureLoaded(); nativeUnload() }
     fun shutdownNative() { ensureLoaded(); nativeShutdown() }

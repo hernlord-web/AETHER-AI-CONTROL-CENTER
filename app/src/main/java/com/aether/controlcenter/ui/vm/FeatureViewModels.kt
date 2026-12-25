@@ -577,15 +577,32 @@ class SettingsAdminViewModel(graph: AppGraph, private val app: Application) : Ba
     private val keyFontScale = androidx.datastore.preferences.core.floatPreferencesKey("theme_font_scale")
     private val keyLiquidGlass = androidx.datastore.preferences.core.booleanPreferencesKey("theme_liquid_glass")
     private val keyGlassStyle = stringPreferencesKey("theme_glass_style")
+    private val keyPalette = stringPreferencesKey("theme_palette")
+    val themePalette: StateFlow<String> = app.settingsDataStore.data.map { it[keyPalette] ?: "JELLY_DEFAULT" }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "JELLY_DEFAULT")
     val liquidGlassEnabled: StateFlow<Boolean> = app.settingsDataStore.data.map { it[keyLiquidGlass] ?: true }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
-    val glassStyle: StateFlow<String> = app.settingsDataStore.data.map { it[keyGlassStyle] ?: "CYBER" }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "CYBER")
+    val glassStyle: StateFlow<String> = app.settingsDataStore.data.map { it[keyGlassStyle] ?: "JELLY" }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "JELLY")
     fun setLiquidGlass(enabled: Boolean) {
         viewModelScope.launch { app.settingsDataStore.edit { it[keyLiquidGlass] = enabled } }
     }
     fun setGlassStyle(style: String) {
         viewModelScope.launch { app.settingsDataStore.edit { it[keyGlassStyle] = style } }
+    }
+
+    fun applyThemePreset(key: String) {
+        val p = com.aether.controlcenter.ui.theme.ThemePalettes.byKey(key) ?: return
+        viewModelScope.launch {
+            app.settingsDataStore.edit {
+                it[keyTheme] = p.mode
+                it[keyAccent] = p.accentHex
+                it[keyGlassStyle] = p.glassStyle
+                it[keyLiquidGlass] = true
+                it[keyPalette] = p.key
+            }
+            show("Theme applied: ${p.label}")
+        }
     }
 
     val themeMode: StateFlow<String> = app.settingsDataStore.data.map { it[keyTheme] ?: "DARK" }
@@ -626,7 +643,7 @@ class SettingsAdminViewModel(graph: AppGraph, private val app: Application) : Ba
     }
 
     fun setTheme(mode: String) {
-        viewModelScope.launch { app.settingsDataStore.edit { it[keyTheme] = mode } }
+        viewModelScope.launch { app.settingsDataStore.edit { it[keyTheme] = mode; it.remove(keyPalette) } }
     }
 
     fun setThemeAccent(hex: String) {
@@ -635,7 +652,7 @@ class SettingsAdminViewModel(graph: AppGraph, private val app: Application) : Ba
             show("Enter a 6-digit hex color like #19C6B3")
             return
         }
-        viewModelScope.launch { app.settingsDataStore.edit { it[keyAccent] = clean }; show("Accent color applied") }
+        viewModelScope.launch { app.settingsDataStore.edit { it[keyAccent] = clean; it.remove(keyPalette) }; show("Accent color applied") }
     }
 
     fun setThemeFontScale(scale: Float) {

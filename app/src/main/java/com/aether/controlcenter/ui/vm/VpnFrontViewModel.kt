@@ -12,7 +12,7 @@ import com.aether.controlcenter.network.ProxySourceMode
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 
-class VpnFrontViewModel(graph: AppGraph) : BaseVm(graph) {
+class VpnFrontViewModel(private val graphRef: AppGraph) : BaseVm(graphRef) {
     val engineStates = graph.multiEngine.states
     val vpnState = AetherVpnService.state
     val proxyState: StateFlow<ProxyEngineState> = graph.proxyEngine.state
@@ -29,6 +29,51 @@ class VpnFrontViewModel(graph: AppGraph) : BaseVm(graph) {
 
     private val _vpnPending = MutableStateFlow<Pair<EngineId, EngineOptions>?>(null)
     val vpnPending: StateFlow<Pair<EngineId, EngineOptions>?> = _vpnPending
+
+    private val prefs = graphRef.publicContext.getSharedPreferences("aether_vpn_front", android.content.Context.MODE_PRIVATE)
+    private val _connectionMode = MutableStateFlow(prefs.getString("connection_mode", "VPN") ?: "VPN") // VPN by default; PROXY only when user chooses
+    val connectionMode: StateFlow<String> = _connectionMode.asStateFlow()
+
+    private val _selectedEngine = MutableStateFlow(EngineId.AETHER)
+    val selectedEngine: StateFlow<EngineId> = _selectedEngine.asStateFlow()
+
+    fun setSelectedEngine(e: EngineId) { _selectedEngine.value = e }
+
+    fun setConnectionMode(mode: String) {
+        val m = if (mode.uppercase() == "PROXY") "PROXY" else "VPN"
+        _connectionMode.value = m
+        prefs.edit().putString("connection_mode", m).apply()
+        // Switching explicitly to Proxy disconnects System VPN so the mode is never ambiguous.
+        if (m == "PROXY" && vpnState.value.connected) {
+            viewModelScope.launch {
+                graphRef.multiEngine.stopSystemVpn(EngineId.AETHER)
+                graphRef.multiEngine.stopAll()
+                graphRef.networkManager.setManualAppProxyHostPort(null)
+            }
+        }
+    }
+
+    fun stopAllAndVpn() {
+        if (_busyEngine.value != null) return
+        viewModelScope.launch {
+            _busyEngine.value = "stop_all"
+            runCatching {
+                AetherVpnService.stopService(graphRef.publicContext)
+                graphRef.multiEngine.stopAll()
+                graphRef.networkManager.setManualAppProxyHostPort(null)
+            }
+            show("VPN and proxy stopped")
+            checkIp(true)
+            _busyEngine.value = null
+        }
+    }
+
+    fun toggleMainPower() {
+        val anyActive = vpnState.value.connected || vpnState.value.connecting || engineStates.value.values.any { it.running || it.starting }
+        if (anyActive) stopAllAndVpn()
+        else if (_connectionMode.value == "PROXY") connectProxy(_selectedEngine.value)
+        else connectVpn(_selectedEngine.value)
+    }
 
     fun updateOptions(engine: EngineId, transform: (EngineOptions) -> EngineOptions) {
         _options.value = _options.value + (engine to transform(_options.value[engine] ?: EngineOptions()))

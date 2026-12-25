@@ -36,6 +36,7 @@ fun AiStudioScreen(vm: StudioViewModel, onOpenModels: () -> Unit, onOpenApiProvi
     var selectedPersonaId by remember { mutableStateOf<String?>(null) }
 
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item { JevDecisionCard() }
         item {
             DashboardCard(title = "LLM Backend & Web Search") {
                 ChoiceChips(

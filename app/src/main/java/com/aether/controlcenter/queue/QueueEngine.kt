@@ -34,7 +34,8 @@ class QueueEngine(
     private val notifications: NotificationCenter,
     private val zeroTrust: ZeroTrust,
     private val llmCompletionProvider: (() -> com.aether.controlcenter.ai.LlmCompletionService)? = null,
-    private val botManagerProvider: () -> BotManager
+    private val botManagerProvider: () -> BotManager,
+    private val decisionTriageProvider: (suspend (String) -> com.aether.controlcenter.ai.DecisionResult?)? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var loopJob: Job? = null
@@ -109,7 +110,28 @@ class QueueEngine(
     }
 
     suspend fun enqueueIncoming(task: QueueTaskEntity) {
-        val inserted = db.queueDao().insertIgnore(task)
+        val triage = runCatching { decisionTriageProvider?.invoke(task.prompt) }.getOrNull()
+        if (triage != null && triage.label == "SPAM" && triage.confidence >= 0.75f) {
+            db.queueDao().insertIgnore(task.copy(
+                status = "COMPLETED",
+                result = "Skipped automatically by JEV decision model (SPAM, confidence ${"%.2f".format(triage.confidence)}).",
+                finishedAt = System.currentTimeMillis()
+            ))
+            return
+        }
+        val adjusted = if (triage != null) {
+            val boost = (triage.label == "REQUEST" || triage.label == "QUESTION")
+            val newPri = if (boost) (task.priority - 1).coerceAtLeast(1) else task.priority
+            val extra = runCatching {
+                val obj = appJson.parseToJsonElement(task.extraJson).jsonObject.toMutableMap()
+                obj["decisionLabel"] = JsonPrimitive(triage.label)
+                obj["decisionConfidence"] = JsonPrimitive(triage.confidence)
+                obj["decisionEngine"] = JsonPrimitive("JEV")
+                JsonObject(obj).toString()
+            }.getOrDefault(task.extraJson)
+            task.copy(priority = newPri, extraJson = extra)
+        } else task
+        val inserted = db.queueDao().insertIgnore(adjusted)
         if (inserted != -1L) startLoop()
     }
 
@@ -321,6 +343,12 @@ class QueueEngine(
             }
             if (isOutboundBot) {
                 append("\nYou are replying to an incoming message. Write ONLY the reply message text itself, without meta commentary or quotation wrappers.")
+                val dl = runCatching { appJson.parseToJsonElement(task.extraJson).jsonObject["decisionLabel"]?.jsonPrimitive?.content }.getOrNull()
+                when (dl) {
+                    "REQUEST" -> append(" This incoming message was classified by JEV decision engine as an action REQUEST — directly fulfill the request or give concrete steps.")
+                    "QUESTION" -> append(" This message is a QUESTION — answer it clearly and concisely first.")
+                    "COMMENT" -> append(" This is general feedback/comment — acknowledge warmly and respond naturally.")
+                }
             }
             if (rag.isNotBlank()) append("\n\n").append(rag)
         }

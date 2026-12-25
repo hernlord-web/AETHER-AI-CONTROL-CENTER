@@ -77,7 +77,32 @@ class IpIntelEngine(private val proxyProvider: () -> Proxy? = { null }) {
             }
         }.onFailure { lastErr = it.message }
 
-        // 2. Cloudflare trace + country centroid fallback
+        // 2. ipapi.co JSON fallback (real city + lat/lon)
+        runCatching {
+            val r = client.newCall(Request.Builder().url("https://ipapi.co/json/").header("User-Agent", ua).header("Accept", "application/json").build()).awaitResponse()
+            r.use { resp ->
+                if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
+                val root = appJson.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
+                val cc = root["country_code"]?.jsonPrimitive?.content.orEmpty().uppercase()
+                val ip = root["ip"]?.jsonPrimitive?.content.orEmpty()
+                if (cc.isBlank() || ip.isBlank()) throw IllegalStateException("ipapi.co empty result")
+                val coords = defaultCoords(cc)
+                val info = IpCountryInfo(
+                    ip = ip, countryCode = cc, countryName = root["country_name"]?.jsonPrimitive?.content.orEmpty().ifBlank { countryNameFor(cc) },
+                    city = root["city"]?.jsonPrimitive?.content.orEmpty(),
+                    region = root["region"]?.jsonPrimitive?.content.orEmpty(),
+                    org = root["org"]?.jsonPrimitive?.content.orEmpty(),
+                    isp = root["org"]?.jsonPrimitive?.content.orEmpty(),
+                    latitude = root["latitude"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: coords.first,
+                    longitude = root["longitude"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: coords.second,
+                    source = "ipapi.co", routeLabel = routeLabel, tunneled = tunneled, checkedAt = now
+                )
+                _info.value = info
+                return@withContext Result.success(info)
+            }
+        }.onFailure { lastErr = it.message }
+
+        // 3. Cloudflare trace + country centroid fallback
         runCatching {
             val r = client.newCall(Request.Builder().url("https://www.cloudflare.com/cdn-cgi/trace").header("User-Agent", ua).build()).awaitResponse()
             r.use { resp ->

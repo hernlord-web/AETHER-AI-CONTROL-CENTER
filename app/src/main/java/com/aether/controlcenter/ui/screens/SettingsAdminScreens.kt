@@ -106,9 +106,35 @@ fun SettingsScreen(vm: SettingsAdminViewModel, onNavigate: (String) -> Unit) {
                 val glassStyle by vm.glassStyle.collectAsState()
                 ToggleSwitch("Liquid Glass Material & Spring Physics", liquidGlass, { vm.setLiquidGlass(it) }, subtitle = "Refraction, spectral dispersion, specular rims and moerat press-stretch springs")
                 if (liquidGlass) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) {
-                        listOf("CYBER" to "Cyber Glass", "CLEAR" to "Clear", "FROSTED" to "Frosted").forEach { (k, label) ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(top = 6.dp)) {
+                        listOf("JELLY" to "Jelly", "CYBER" to "Cyber", "CLEAR" to "Clear", "FROSTED" to "Frosted").forEach { (k, label) ->
                             FilterChip(selected = glassStyle == k, onClick = { vm.setGlassStyle(k) }, label = { Text(label) }, modifier = Modifier.testTag("glass_style_$k"))
+                        }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                Text("Theme Gallery (16 Presets • Jelly Glass)", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall)
+                Spacer(Modifier.height(6.dp))
+                val themePalette by vm.themePalette.collectAsState()
+                com.aether.controlcenter.ui.theme.ThemePalettes.presets.chunked(2).forEach { rowPair ->
+                    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        rowPair.forEach { preset ->
+                            val bg = Color(0xFF000000L or preset.bgHex)
+                            val acc = Color(0xFF000000L or (preset.accentHex.toLongOrNull(16) ?: 0x19C6B3L))
+                            Card(
+                                modifier = Modifier.weight(1f).clickable { vm.applyThemePreset(preset.key) }.testTag("theme_preset_${preset.key}"),
+                                colors = CardDefaults.cardColors(containerColor = bg),
+                                border = if (themePalette == preset.key) androidx.compose.foundation.BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null
+                            ) {
+                                Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Box(Modifier.size(16.dp).background(acc, RoundedCornerShape(4.dp)))
+                                        Box(Modifier.size(16.dp).background(Color(0xFF000000L or preset.surface2Hex), RoundedCornerShape(4.dp)))
+                                        Box(Modifier.size(16.dp).background(Color(0xFF000000L or preset.secondaryHex), RoundedCornerShape(4.dp)))
+                                    }
+                                    Text(preset.label, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = Color(0xFFF1F3F5).let { if (preset.mode == "LIGHT") Color(0xFF14181E) else it }, maxLines = 1)
+                                }
+                            }
                         }
                     }
                 }

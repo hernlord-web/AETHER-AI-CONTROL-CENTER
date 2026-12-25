@@ -168,6 +168,11 @@ fun ModelLibraryScreen(vm: ModelLibraryViewModel, onOpenStudio: () -> Unit) {
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) vm.importGguf(uri)
     }
+    val multiPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (!uris.isNullOrEmpty()) vm.importMultiple(uris)
+    }
+    var urlDialog by remember { mutableStateOf(false) }
+    var urlInput by remember { mutableStateOf("") }
     var pathDialog by remember { mutableStateOf(false) }
     var configModel by remember { mutableStateOf<ModelEntity?>(null) }
     var pathInput by remember { mutableStateOf("") }
@@ -178,6 +183,8 @@ fun ModelLibraryScreen(vm: ModelLibraryViewModel, onOpenStudio: () -> Unit) {
                 Text("Import .gguf files from device storage. Metadata and quantization are parsed from the GGUF header; models are copied into app-private storage and loaded lazily into a single llama.cpp runtime instance.", style = MaterialTheme.typography.bodySmall)
                 FlowRowCompact {
                     PrimaryButton(action(BC.modelImport, loading = busy) { picker.launch(arrayOf("*/*")) })
+                    SecondaryButton(action(BC.modelImport.copy(id = "btn_model_import_shards"), enabled = !busy) { multiPicker.launch(arrayOf("*/*")) }, textOverride = "Import All Shards (Qwen/Unsloth)")
+                    SecondaryButton(action(BC.modelImport.copy(id = "btn_model_url_download"), enabled = !busy) { urlDialog = true }, textOverride = "Download from URL")
                     SecondaryButton(action(BC.modelImportPath, enabled = !busy) { pathDialog = true })
                     SecondaryButton(action(BC.modelStartEngine, enabled = !busy, loading = busy) { vm.startLlamaEngine() }, textOverride = "Start llama.cpp Engine")
                     SecondaryButton(action(BC.modelStopEngine, enabled = engine.isModelLoaded && !busy) { vm.unload() }, textOverride = "Stop llama.cpp Engine")
@@ -194,7 +201,21 @@ fun ModelLibraryScreen(vm: ModelLibraryViewModel, onOpenStudio: () -> Unit) {
                 engine.lastError?.let { ErrorState(it) }
             }
         }
-        if (models.isEmpty()) item { EmptyState("No GGUF models imported", "Tap Import GGUF to select a local .gguf model file from your device.") }
+        item {
+            DashboardCard(title = "Default & Recommended GGUF Models") {
+                Text("Start with the tiny default model (SmolLM2 135M, ~100 MB) — loads in seconds on any Android phone and powers chat + JEV decisions. Need bigger Qwen or Unsloth models? Use presets or Download from URL / Import All Shards (supports multi-part GGUF and Q8 KV cache for long contexts).", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                com.aether.controlcenter.ai.ModelCatalog.presets.forEach { preset ->
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                        Column(Modifier.weight(1f)) {
+                            Text(preset.title + if (preset.isDefault) "  (DEFAULT)" else "", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                            Text(preset.subtitle, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        PrimaryButton(action(BC.modelImport.copy(id = "btn_dl_${preset.id}"), enabled = !busy, loading = busy) { vm.downloadPreset(preset) }, textOverride = if (preset.isDefault) "Install Tiny Default" else "Download")
+                    }
+                }
+            }
+        }
+        if (models.isEmpty()) item { EmptyState("No GGUF models imported yet", "Tap 'Install Tiny Default' above for an instant 100 MB model, or Import GGUF for your own Qwen/Unsloth files.") }
         items(models, key = { it.id }) { m ->
             DashboardCard(title = m.displayName, headerTrailing = { StatusBadge(m.status, statusColor(m.status)) }) {
                 KeyVal("Quantization", m.quantization)
@@ -212,6 +233,16 @@ fun ModelLibraryScreen(vm: ModelLibraryViewModel, onOpenStudio: () -> Unit) {
                 }
             }
         }
+    }
+
+    if (urlDialog) {
+        AlertDialog(onDismissRequest = { urlDialog = false }, title = { Text("Download GGUF from Direct URL") }, text = {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                InputField(urlInput, { urlInput = it }, "https://huggingface.co/.../model-q4_k_m.gguf")
+                Text("Large files stream directly to disk and are validated with the streaming GGUF header parser.", style = MaterialTheme.typography.labelSmall)
+            }
+        }, confirmButton = { PrimaryButton(action(BC.modelImport.copy(id = "btn_url_dl_confirm"), enabled = urlInput.startsWith("http")) { vm.downloadUrl(urlInput); urlDialog = false }) },
+            dismissButton = { SecondaryButton(action(BC.dialogCancel) { urlDialog = false }) })
     }
 
     if (pathDialog) {

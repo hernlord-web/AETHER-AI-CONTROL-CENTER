@@ -53,6 +53,9 @@ interface AIModelEngine {
     suspend fun initEngine(): Result<String> = Result.success("Engine initialized")
     fun generate(prompt: String, systemPrompt: String = "", config: InferenceConfig = InferenceConfig()): Flow<String>
     fun cancelGeneration()
+
+    /** JEV-style constrained next-token logit scoring over candidate decision labels. */
+    suspend fun scoreChoices(systemPrompt: String, prompt: String, choices: List<String>, biases: FloatArray? = null): FloatArray? = null
 }
 
 /**
@@ -92,11 +95,14 @@ class LlamaCppModelEngine(private val context: Context) : AIModelEngine {
             runCatching {
                 val file = File(model.path)
                 require(file.exists() && file.isFile && file.canRead()) { "Model file not found or unreadable: ${file.name}" }
-                val gguf = GgufParser.validateAndRead(file.absolutePath).getOrThrow()
+                val entryPath = GgufParser.resolveEntryShardPath(file.absolutePath)
+                val missing = GgufParser.missingShardPaths(entryPath)
+                require(missing.isEmpty()) { "Missing GGUF shard(s): ${missing.take(2).joinToString { it.name }}. Import all shards together." }
+                val gguf = GgufParser.validateAndRead(entryPath).getOrThrow()
                 ensureInitialized()
                 if (_state.value.isModelLoaded) {
                     _state.value = _state.value.copy(status = EngineStatus.UNLOADING)
-                    LlamaNativeBridge.unloadNative()
+                    runCatching { LlamaNativeBridge.unloadNative() }
                 }
                 _state.value = _state.value.copy(
                     status = EngineStatus.LOADING,
@@ -105,10 +111,10 @@ class LlamaCppModelEngine(private val context: Context) : AIModelEngine {
                     lastError = null,
                     ramBytes = measureRssBytes()
                 )
-                val rc = LlamaNativeBridge.loadNative(file.absolutePath)
+                val rc = LlamaNativeBridge.loadNative(entryPath)
                 if (rc != 0) throw IllegalStateException("llama.cpp rejected model architecture/format (code $rc). Architecture: ${gguf.architecture}")
                 val p = LlamaNativeBridge.prepareNative(
-                    model.contextSize.coerceIn(512, 32768),
+                    model.contextSize.coerceIn(512, 65536),
                     model.threads.coerceIn(1, 16)
                 )
                 if (p != 0) throw IllegalStateException("Failed to allocate llama context ($p). Reduce context size or close background apps.")
@@ -133,7 +139,7 @@ class LlamaCppModelEngine(private val context: Context) : AIModelEngine {
                 cancelFlag = true
                 if (nativeReady) {
                     _state.value = _state.value.copy(status = EngineStatus.UNLOADING)
-                    LlamaNativeBridge.unloadNative()
+                    runCatching { LlamaNativeBridge.unloadNative() }
                 }
                 _state.value = EngineState(
                     status = if (nativeReady) EngineStatus.READY else EngineStatus.UNINITIALIZED,
@@ -199,6 +205,16 @@ class LlamaCppModelEngine(private val context: Context) : AIModelEngine {
     override fun cancelGeneration() {
         cancelFlag = true
     }
+
+    override suspend fun scoreChoices(systemPrompt: String, prompt: String, choices: List<String>, biases: FloatArray?): FloatArray? =
+        withContext(inferenceDispatcher) {
+            if (!_state.value.isModelLoaded || choices.isEmpty()) return@withContext null
+            runCatching {
+                LlamaNativeBridge.scoreChoicesNative(systemPrompt, prompt, choices.toTypedArray(), biases)
+            }.getOrNull().also {
+                _state.value = _state.value.copy(status = EngineStatus.MODEL_READY)
+            }
+        }
 
     private fun measureRssBytes(): Long = runCatching {
         RandomAccessFile("/proc/self/status", "r").use { raf ->
