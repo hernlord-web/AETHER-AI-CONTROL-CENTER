@@ -39,7 +39,7 @@ enum class EngineId(val key: String, val title: String, val defaultSocksPort: In
             return entries.firstOrNull {
                 it.key.equals(n, true) || it.name.equals(n, true) || it.binaryName.removeSuffix(".so").removePrefix("lib") == n
             } ?: when (n) {
-                "singbox_lantern", "sagernet", "pnisingbox" -> SINGBOX
+                "singbox_lantern", "sing_box", "sagernet", "pnisingbox" -> SINGBOX
                 "pnifoxcore", "pnifox" -> PNIFOX_CORE
                 "opera" -> OPERA_VPN
                 "aether", "core" -> AETHER
