@@ -1,34 +1,39 @@
-# AETHER AI Control Center v1.2.0
+# AETHER AI Control Center v1.3.0
 
-Major VPN engine, protocol-mixing, IP-change verification, and disconnect lifecycle update — integrating protocols and cores from **QW-Aether**, **pni-vpn (PNIFOX)**, and **MSN-GUARD** without removing any existing features.
+Feature, reliability and bug-fix release focused on Telegram task approvals, a multi-turn LLM chat, independent VPN/Proxy controls, selective Web Monitor capture, best-server picking, and automatic IP-based timezone spoofing.
 
-## New VPN Protocols & Cores (all existing engines kept)
-- **Tor 0.4.9 + Lyrebird** (from pni-vpn / MSN-GUARD): Obfs4 bridges, Meek CDN, Snowflake, custom bridge lines, and `Socks5Proxy` / `TOR_PT_PROXY` chaining. SOCKS5 on `127.0.0.1:18315`.
-- **sing-box Multi-Protocol + Outline Anti-DPI** (from pni-vpn): Hysteria2, TUIC v5, AnyTLS, VLESS (incl. Reality), Trojan, VMess, Shadowsocks, SSH, WireGuard endpoints, and multi-link `urltest` pools (`urltest` outbound pool). Outline mobileproxy mode supports `split` / `tlsfrag` specs. SOCKS5 on `127.0.0.1:18316`.
-- **AnyTLS dedicated engine** (MSN-GUARD + pni-vpn): `anytls://` link or host/password entry over sing-box `anytls` outbound. SOCKS5 on `127.0.0.1:18317`.
-- **PNIFOX Core** (from pni-vpn): native Go Cloudflare MASQUE (HTTP/3 with H2 fallback, STUN preamble), MiM double-hop, and embedded Psiphon foreign-IP exit with country selection. SOCKS5 on `127.0.0.1:18318`.
-- **Opera VPN** (from pni-vpn): Surfeasy exit with region selection (EU / AM / AS / SE) and local HTTP→SOCKS5 bridge on `127.0.0.1:18319`.
+## Fixed: Telegram Approval Flow
+- Telegram inline keyboard confirmations now actually resolve the waiting task:
+  - `getUpdates` requests and parses `callback_query` (inline button taps) in addition to plain messages.
+  - Approval prompts include ✅ Approve (`ap:<taskId>`) and ❌ Reject (`rj:<taskId>`) inline buttons, sent automatically when a Telegram-originated task enters `WAITING_APPROVAL`.
+  - Bot answers the callback (`answerCallbackQuery`), edits the prompt to show the result, and audits `TG_APPROVE_CALLBACK` / `TG_REJECT_CALLBACK`.
+- Added `/approve <id>` and `/reject <id>` commands as a text fallback for chats where inline buttons are unavailable.
+- Existing approval flow, audit log and queue engine handling are unchanged; only the Telegram transport was extended.
 
-All new native binaries are downloaded from official upstream release APKs with SHA-256 checksum verification for `arm64-v8a`, `armeabi-v7a`, and `x86_64` (`scripts/fetch-native-deps.sh`).
+## New: LLM Chat Screen
+- The LLM studio now has two tabs: **Single Prompt** and **Chat**.
+- Multi-turn chat with streaming token output, conversation history per session, multiple named sessions (persisted locally), new-chat / delete-chat / clear, persona selection, and stop-generation.
+- Chat state survives app restarts (`aether_llm_chat` / `aether_llm_chat_msgs`), and the chat view model is registered in the app service graph.
 
-## Fixed: Protocol Mixing (Aether + Psiphon + all engines)
-- Mixing now works in **both directions and for all 9 engines** via per-engine underlay chips and legacy `chainUpstream` links:
-  - Psiphon over underlay uses `UpstreamProxyURL` + `LimitTunnelProtocols` with TCP-only Psiphon protocols (QUIC/inproxy excluded because Psiphon disallows them with upstream proxies).
-  - Aether uses native `--upstream socks5://127.0.0.1:<port>`. Selecting "via Psiphon" automatically starts Psiphon first if not running, then chains Aether through it.
-  - Tor uses `Socks5Proxy` (direct) or managed `TOR_PT_PROXY` for Lyrebird bridges (never both together).
-  - SHARD/Xray uses `proxySettings.tag` chaining; sing-box/AnyTLS/WireGuard use `detour: chain-upstream`; PNIFOX Core uses `-upstream-socks`; Opera uses `-proxy` and `-api-proxy`.
-- Chain hops start sequentially bottom-up; each hop is verified through its own SOCKS5 port, and the exit engine is marked `isPrimaryExit` so TUN and app proxy point to the final exit.
+## Fixed: VPN Toggle & Independent Proxy Mode
+- The circular power button now toggles **VPN only** — a single tap stops the VPN immediately, even while a tunnel is still connecting (stop is synchronous and cancels in-flight scans).
+- Added a separate **Proxy Mode** button that starts/stops the app-level proxy independently of the VPN; the two buttons no longer interfere with each other (independent generation counters and busy flags).
+- Added a **Best engine** auto-pick action that probes candidate engines, measures latency to the Cloudflare trace endpoint, resolves exit IP/country, and scores IP health (0–100) to choose the fastest/healthiest one.
+- `AetherVpnService` exposes a singleton and `killForStop()` for deterministic teardown; stale busy state is cleared on reconnect.
+- Added a timezone-spoofing switch on the VPN front card.
 
-## Fixed: Real IP Change & Verification
-- Root cause: the app excluded itself from TUN (`addDisallowedApplication`) and the IP checker used generic `proxyProvider()` while labeling results "System VPN (TUN)", so checks often went direct.
-- IP check now explicitly dials through the active exit engine's SOCKS5 proxy (`checkWithProxy`) with no-cache headers, compares egress against direct pre-connect IP, and never labels a direct connection as tunneled.
-- Fixed invalid Psiphon `LimitTunnelProtocols` entries (`FRONTED-MEEK-CDN-*`) that filtered out all servers and prevented Psiphon tunnels from establishing.
+## New: Web Monitor Selective Area Capture
+- Tap to capture a page's content; tap a word to select it; **Expand** / **Shrink** now grow or reduce the selected element or area in steps.
+- Drag a box on the page to define a custom capture area; the selection can be grown/shrunk with configurable step size, and **Capture** only includes text lines, links and images that intersect the selected area.
+- Added reversed **Shrink** button/contract (`monShrink`) alongside Expand, plus area reset and scroll-into-view helpers in `selector_bridge.js`.
+- Timezone override JS is injected into WebView pages on load so sites see the spoofed timezone.
 
-## Fixed: Clean VPN & Engine Disconnect
-- Stopping the VPN previously closed only TUN while Psiphon/Aether/Lantern/SHARD processes and app proxy ports stayed alive.
-- `AetherVpnService` (revoke, Stop All, task removal, `onDestroy`) and `MultiEngineManager` now share one singleton and synchronously terminate all child engine processes, pluggable-transport sessions, and helper bridges, close TUN, reset proxy state, and clear manual app proxy settings.
-- Stop/Disconnect is non-blocking and cancels in-flight tunnel scans immediately (generation counter), so Stop works even while a protocol is still searching.
+## New: IP-based Fake Timezone
+- New `TimezoneSpoofer` engine (SharedPreferences `aether_timezone`): when the VPN tunnel comes up, the app resolves the exit IP's country/city and applies the matching IANA timezone (system timezone via `AlarmManager` + `java.util.TimeZone` default, plus a JS shim for WebView pages).
+- Restores the original timezone automatically when the tunnel stops; timezone data is enriched from `ipwho.is` / `ipapi.co` with country/city fallback maps.
+- Added `SET_TIME_ZONE` permission and registered the spoofer in the app graph.
 
 ## Testing
-- Added JVM unit tests for link parsing, sing-box outbound/detour/urltest JSON, Tor torrc/PT config, and Psiphon upstream config.
-- Added Android instrumentation tests for bundled core presence, process cleanup after stop, chain mixing cleanup, System VPN lifecycle, and VPN Front UI tab navigation.
+- Added `TelegramApprovalAndTimezoneTests` (7 tests) covering callback parsing, approval/rejection paths, timezone resolution/apply/restore, and JS shim generation.
+- Full JVM unit test suite: **76 tests, 0 failures**.
+- `selector_bridge.js` area-capture/expand/shrink logic verified in Chromium (Playwright).
