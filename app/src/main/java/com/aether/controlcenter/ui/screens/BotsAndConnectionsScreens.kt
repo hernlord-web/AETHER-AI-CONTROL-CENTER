@@ -112,18 +112,52 @@ fun BotManagerScreen(vm: BotViewModel) {
         var oauthCodeInput by remember { mutableStateOf("") }
         var apiBaseUrl by remember { mutableStateOf(eb?.apiBaseUrl ?: "") }
         var pollInterval by remember { mutableStateOf((eb?.pollIntervalMinutes ?: 3).toString()) }
+        var tokenCheck by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+        var tokenBusy by remember { mutableStateOf(false) }
 
         AlertDialog(onDismissRequest = { activeDialog = null }, title = { Text(if (eb == null) "Configure Bot" else "Edit ${eb.name}") }, text = {
             LazyColumn(Modifier.heightIn(max = 540.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (eb == null) {
                     item { ChoiceChips(listOf("TELEGRAM" to "Telegram", "DISCORD" to "Discord", "YOUTUBE" to "YouTube", "TWITTER" to "X / Twitter"), platform, { platform = it }) }
                 }
-                item { InputField(name, { name = it }, "Display name") }
-                if (platform != "YOUTUBE") {
-                    item { InputField(secret, { secret = it }, if (eb != null) "New token (leave blank to keep current)" else if (platform == "TELEGRAM") "Telegram Bot API token" else "Discord Bot token") }
-                    item { InputField(targetId, { targetId = it }, if (platform == "TELEGRAM") "Default chat ID (optional)" else "Default channel ID (optional)") }
+                if (platform == "TELEGRAM" || platform == "DISCORD") {
+                    item {
+                        Text(
+                            if (platform == "TELEGRAM") "1. Open @BotFather in Telegram → /newbot → copy the token → paste it below."
+                            else "1. Discord Developer Portal → Bot → Reset Token → copy → paste below.",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    item {
+                        InputField(
+                            secret, { secret = it; tokenCheck = null },
+                            if (eb != null) "New token (leave blank to keep current)" else if (platform == "TELEGRAM") "Telegram Bot API token (123456:ABC-DEF…)" else "Discord Bot token"
+                        )
+                    }
+                    if (platform == "TELEGRAM") {
+                        item {
+                            FlowRowCompact {
+                                SecondaryButton(action(BC.botTest.copy(id = "btn_bot_validate_token"), enabled = secret.isNotBlank() && !tokenBusy) {
+                                    tokenBusy = true
+                                    vm.probeTelegram(secret, apiBaseUrl) { ok, msg ->
+                                        tokenBusy = false
+                                        tokenCheck = ok to msg
+                                        if (ok && name.isBlank()) name = msg.substringAfter("@").substringBefore(" (").ifBlank { "Telegram Bot" }
+                                    }
+                                }, textOverride = if (tokenBusy) "Checking…" else "2. Check token")
+                            }
+                            tokenCheck?.let { (ok, msg) ->
+                                Text(msg, style = MaterialTheme.typography.labelSmall, color = if (ok) com.aether.controlcenter.ui.theme.AetherSuccess else MaterialTheme.colorScheme.error)
+                            }
+                        }
+                    }
+                    item {
+                        InputField(targetId, { targetId = it }, if (platform == "TELEGRAM") "Default chat ID (optional — send a message to @userinfobot to get yours)" else "Default channel ID (optional)")
+                    }
                     if (platform == "DISCORD") item { InputField(guildId, { guildId = it }, "Discord guild ID (optional)") }
-                } else {
+                }
+                if (platform == "TELEGRAM" || platform == "DISCORD") item { InputField(name, { name = it }, "Display name") }
+                if (platform == "YOUTUBE") {
                     item { Text("YouTube OAuth 2.0 (PKCE, YouTube Data API v3)", style = MaterialTheme.typography.titleSmall) }
                     item { InputField(clientId, { clientId = it }, "Google OAuth Client ID (Android/Desktop type)") }
                     item {

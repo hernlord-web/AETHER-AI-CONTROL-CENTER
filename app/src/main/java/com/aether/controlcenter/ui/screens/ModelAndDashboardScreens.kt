@@ -105,12 +105,19 @@ fun DashboardScreen(vm: DashboardViewModel, onNavigate: (String) -> Unit) {
 
         item {
             val appProxy = netStatuses["xray_app_proxy"]
-            DashboardCard(title = "NETWORK", headerTrailing = { StatusBadge(if (vpn.connected || appProxy?.state?.name == "CONNECTED") "CONNECTED" else "DISCONNECTED", statusColor(if (vpn.connected || appProxy?.state?.name == "CONNECTED") "CONNECTED" else "DISCONNECTED")) }) {
-                KeyVal("VPN status", if (vpn.connected) "Connected • ${vpn.serverName}" else if (vpn.connecting) "Connecting…" else "Disconnected")
-                KeyVal("Proxy status", appProxy?.state?.name ?: "DISCONNECTED")
-                KeyVal("Active core", if (vpn.connected) "Xray + hev-socks5-tunnel" else if (appProxy?.state?.name == "CONNECTED") "Xray-core" else "None")
-                KeyVal("Active server", vpn.serverName.takeIf { it.isNotBlank() } ?: appProxy?.activeServer ?: "None")
-                SecondaryButton(action(BC.netOpenSubs) { onNavigate(NavDest.Network.route) }, textOverride = "Open Network Manager")
+            val vpnOn = vpn.connected || appProxy?.state?.name == "CONNECTED"
+            val net = com.aether.controlcenter.ui.theme.LocalExtendedColors.current
+            // One VPN card, one button: everything about the VPN lives on the VPN screen.
+            DashboardCard(title = "VPN", headerTrailing = { StatusBadge(if (vpnOn) "CONNECTED" else "OFF", if (vpnOn) net.success else MaterialTheme.colorScheme.onSurfaceVariant) }) {
+                Text(
+                    when {
+                        vpn.connected -> "Connected • ${vpn.serverName.ifBlank { "System VPN" }}"
+                        vpn.connecting -> "Connecting…"
+                        else -> "Disconnected — tap to open the VPN screen and connect"
+                    },
+                    style = MaterialTheme.typography.bodySmall
+                )
+                SecondaryButton(action(BC.navAether) { onNavigate(NavDest.VpnFront.route) }, textOverride = "Open VPN")
             }
         }
 

@@ -133,11 +133,21 @@ class BotManager(
         syncRuntimeLoops()
     }
 
+    /** Validates a Telegram token before/while saving (getMe against the draft token + base URL). */
+    suspend fun probeTelegramToken(token: String, apiBaseUrl: String = ""): Result<String> = runCatching {
+        val t = token.trim()
+        require(t.matches(Regex("^\\d{5,}:[A-Za-z0-9_-]{20,}$"))) { "That does not look like a Telegram bot token (expected 123456:ABC-DEF…)" }
+        val me = TelegramApi(t, proxyProvider(), apiBaseUrl.ifBlank { null }).getMe()
+        "@${me.username} (${me.firstName}, id=${me.id})"
+    }
+
     suspend fun testConnection(botId: String): Result<String> = runCatching {
         val bot = db.botDao().getById(botId) ?: throw IllegalArgumentException("Bot not found")
         val info: String = when (bot.platform) {
             "TELEGRAM" -> {
-                val api = TelegramApi(botSecretPlain(bot), proxyProvider())
+                // Use the bot's own API base URL (custom proxy/mirror) just like the polling loop — before
+                // this, testing a Telegram bot with a custom base URL hit api.telegram.org directly.
+                val api = TelegramApi(botSecretPlain(bot), proxyProvider(), bot.apiBaseUrl.ifBlank { null })
                 val me = api.getMe()
                 "@${me.username} (${me.firstName}, id=${me.id})"
             }

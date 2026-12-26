@@ -53,6 +53,15 @@ class BotViewModel(graph: AppGraph, private val app: android.app.Application) : 
         }
     }
 
+    /** Live probe of a Telegram token from the add/edit form (does not save anything). */
+    fun probeTelegram(token: String, apiBaseUrl: String = "", onResult: (Boolean, String) -> Unit) {
+        viewModelScope.launch {
+            val r = graph.botManager.probeTelegramToken(token, apiBaseUrl)
+            r.onSuccess { onResult(true, "Token OK: $it") }
+                .onFailure { onResult(false, it.message ?: "Token check failed") }
+        }
+    }
+
     fun testBot(id: String) {
         if (_busyBotId.value != null) return
         viewModelScope.launch {

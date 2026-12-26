@@ -51,7 +51,8 @@ class XrayProcessManager(private val context: Context) {
 
                 val workDir = File(context.filesDir, "xray-work").apply { mkdirs() }
                 val configFile = File(workDir, "xray-config.json")
-                val configJson = XrayConfigBuilder.buildClientConfig(server, socksPort, resolveServerIp = true)
+                val iranOn = VpnPrefs.iranBypassEnabled(context)
+                val configJson = XrayConfigBuilder.buildClientConfig(server, socksPort, resolveServerIp = true, iranDirect = iranOn, iranCidrs = if (iranOn) IranBypass.cidrs(context) else emptyList())
                 val tmp = File(workDir, "xray-config.json.tmp")
                 tmp.writeText(configJson)
                 tmp.renameTo(configFile)

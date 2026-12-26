@@ -108,7 +108,11 @@ class AetherVpnService : VpnService() {
             .addAddress("198.18.0.1", 32)
             .addDnsServer(dns1)
             .addDnsServer(dns2)
-        val routes = VpnRouteMath.vpnRoutesExcluding(serverIpv4)
+        // Base rule "Iran": when enabled, Iranian IPv4 space is excluded from TUN routes so local
+        // Iranian traffic bypasses the tunnel (and stays direct via the phone's ISP).
+        val iranDirect = VpnPrefs.iranBypassEnabled(this)
+        val routes = if (iranDirect) IranBypass.vpnRoutes(serverIpv4, true, this)
+        else VpnRouteMath.vpnRoutesExcluding(serverIpv4)
         for ((cidr, prefix) in routes) builder.addRoute(cidr, prefix)
         try {
             builder.addDisallowedApplication(packageName)

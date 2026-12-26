@@ -294,7 +294,8 @@ object SingBoxProfileBuilder {
         defaultProtocol: String = "auto",
         password: String = "",
         serverAddress: String = "",
-        chainUpstream: String = ""
+        chainUpstream: String = "",
+        region: String = ""
     ): String {
         val trimmed = input.trim()
         val root = if (trimmed.startsWith("{")) {
@@ -331,7 +332,14 @@ object SingBoxProfileBuilder {
                     )
                 }
             } else {
-                val parsed = lines.map { line -> parseLink(line, password) }
+                var parsed = lines.map { line -> parseLink(line, password) }
+                // Region preference: when a 2-letter country code is chosen, prefer pool nodes whose
+                // name/tag contains it (e.g. "US", "Germany", "DE"), so the exit location changes.
+                val cc = region.trim().uppercase()
+                if (cc.matches(Regex("^[A-Z]{2}$")) && parsed.size > 1) {
+                    val matched = parsed.filter { p -> p.outbound.optString("tag").uppercase().contains(cc) }
+                    if (matched.isNotEmpty()) parsed = matched
+                }
                 assembleFromProfiles(parsed, port, chainUpstream)
             }
         }
@@ -383,7 +391,18 @@ object SingBoxProfileBuilder {
             .put(JSONObject().put("type", "udp").put("tag", "dns-remote").put("server", "1.1.1.1").put("detour", "proxy"))
             .put(JSONObject().put("type", "udp").put("tag", "dns-direct").put("server", "1.0.0.1"))
         ).put("final", "dns-remote"))
-        root.put("route", JSONObject().put("default_domain_resolver", "dns-direct").put("final", "proxy"))
+        val route = JSONObject().put("default_domain_resolver", "dns-direct").put("final", "proxy")
+        // Base rule "Iran": .ir domains + Iranian CIDRs go direct (bypass the tunnel).
+        val iranCidrs = IranBypass.cachedCidrs
+        if (IranBypass.routingEnabled) {
+            val rules = JSONArray()
+            rules.put(JSONObject().put("domain_suffix", JSONArray().put("ir").put("xn--mgba3a4f16a")).put("outbound", "direct"))
+            if (iranCidrs.isNotEmpty()) {
+                rules.put(JSONObject().put("ip_cidr", JSONArray(iranCidrs)).put("outbound", "direct"))
+            }
+            route.put("rules", rules)
+        }
+        root.put("route", route)
         return root
     }
 

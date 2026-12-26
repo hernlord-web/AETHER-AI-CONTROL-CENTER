@@ -1,3 +1,44 @@
+# AETHER AI Control Center v1.4.0
+
+Major VPN + bot + Web Monitor rework: one-button VPN with a single settings sheet, per-protocol exit location that every engine honours, Aether key management (auto + manual), the "Iran" base rule, a keystore fix for the "Add bot failed: Caller-provided IV not permitted" error, and a WebAlert-style area picker.
+
+## Fixed: Telegram bot "Caller-provided IV not permitted"
+- `KeystoreCipher.encrypt()` no longer passes a caller IV to the Android Keystore AES-GCM cipher (many devices reject that with `Caller-provided IV not permitted`). The Keystore generates the IV and it is read back from `cipher.iv`.
+- The Add-bot dialog is now guided: paste token → **Check token** (calls `getMe` through the bot's API base URL, works with local Bot API servers), auto-fills the bot name / @username, shows the chat-ID hint.
+- `probeTelegramToken` validates the `123456:ABC…` shape before calling the API so a pasted GitHub PAT gives a clear message instead of a cryptic failure.
+- Bot connection test now uses the configured `apiBaseUrl` (previously always `api.telegram.org`).
+
+## New: One-button VPN, everything else in settings
+- VPN home is now a single **power button** (`vpn_simple_power_card`) + status badge: connected / connecting / off. One tap connects, one tap disconnects — no engine grid, no per-engine start buttons on the home screen.
+- A single **Connection settings** sheet holds: protocol tabs (9 engines), exit location, per-protocol options, Aether key management, the Iran rule, fake timezone and proxy-mode options.
+- The dashboard "NETWORK" card (10 buttons) was replaced by one **VPN** card with a single **Open VPN** button.
+
+## New: Exit location works for every engine
+- One `exitLoc` preference is mapped onto each core's native setting: Aether `--exit-loc`, Psiphon `region`, Tor `ExitNodes {CC}`, sing-box / AnyTLS region node filter, PNIFOX `-country` (Foreign-IP mode is switched on automatically), Opera EU/AM/AS/SE mapping.
+- Exit location is selectable **per protocol** in the settings sheet and persisted (kotlinx.serialization, with defaults for old save files).
+- Lantern has no exit-country switch; the UI says so plainly instead of pretending.
+
+## Fixed: Aether engine on Iran networks
+- New `AetherArgs` builder emits the real native flags: `--masque/--h2/--wg/--gool/--mim`, `--scan`, `--bind`, `--config`, `--masque-config`, `--peer`, `--exit-loc`, `--team`, `--access-id/--access-secret/--access-token/--access-email`, `--dns`, `--masque-sni`, `--fragment --fragment-size 8-16 --fragment-delay 2-10`, `--noize`, `--opener`, `--handshake-via`, `--nat64`, `--route-direct`, `--upstream`.
+- Aether key management: **Auto register** runs the native core with `--register masque` to provision a WARP identity; **Manual** writes an editable `aether-masque.toml` template and accepts a custom identity-file path; **Clear** removes it.
+- Start timeouts are tuned per engine (75 s Aether, 110 s Psiphon, 70 s Tor … instead of one 180–240 s budget), so a dead hop fails fast instead of hanging.
+
+## New: Base rule "Iran"
+- Iranian IPv4 ranges (1,751 CIDRs from `assets/iran_cidrs.txt`) and `.ir` / punycode domains are routed **direct** (local ISP), everything else goes through the VPN.
+- Implemented in three places: TUN split-exclusion (`IranBypass.vpnRoutes`), Xray/sing-box routing rules (`IPIfNonMatch` + `domain:ir`), and Aether `--route-direct`.
+- Toggle in VPN settings, default **on**, persisted in `VpnPrefs`.
+
+## New: WebAlert-style Web Monitor browser
+- Clean address bar (back, URL, Go, desktop toggle) with a big green **Select the Area** button.
+- In select mode: a real "Select the Area" header with a round ✓ confirm, and a bottom action bar with **Expand selection**, **Include similar**, **Choose this**, **Draw area**, area ± size, Undo/Clear and **Confirm**.
+- Area capture grows/shrinks in steps, tapped words expand to their element, and the picked targets are saved to the site.
+
+## Testing
+- New `V14EngineFixTests` (14 tests): Aether argv + exit-loc normalisation/matching, Iran CIDR loading + route exclusion + domain matching + pref default, per-engine exit-location mapping, serialization round-trip, view-model persistence of exit location / selected engine / options, Telegram token regex.
+- Full JVM unit test suite: **90 tests, 0 failures**.
+
+---
+
 # AETHER AI Control Center v1.3.0
 
 Feature, reliability and bug-fix release focused on Telegram task approvals, a multi-turn LLM chat, independent VPN/Proxy controls, selective Web Monitor capture, best-server picking, and automatic IP-based timezone spoofing.

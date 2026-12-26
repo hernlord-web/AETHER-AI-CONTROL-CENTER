@@ -37,6 +37,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.aether.controlcenter.data.db.*
 import com.aether.controlcenter.monitor.ConditionGroup
@@ -435,16 +436,17 @@ fun WebMonitorScreen(vm: MonitorViewModel) {
             }
 
             if (tab == 0) {
+                // ================= WebAlert-style browser + picker =================
                 Column(Modifier.fillMaxSize()) {
                     if (selectMode) {
-                        // ---- Screenshot 2: "Select the Area" / "What matters to you?" header ----
-                        Surface(color = MaterialTheme.colorScheme.primaryContainer, tonalElevation = 2.dp) {
+                        // ---- "Select the Area" header with ✓ confirm (real top bar — no tabs above it) ----
+                        Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 2.dp) {
                             Row(
-                                Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 8.dp),
+                                Modifier.fillMaxWidth().padding(start = 4.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 IconButton(onClick = { exitSelectMode() }, modifier = Modifier.testTag(BC.monCancelSelection.id)) {
-                                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                                    Icon(Icons.Default.Close, contentDescription = "Cancel selection")
                                 }
                                 Column(Modifier.weight(1f)) {
                                     Text(s("select_area"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
@@ -454,7 +456,7 @@ fun WebMonitorScreen(vm: MonitorViewModel) {
                                     Icon(Icons.Default.HelpOutline, contentDescription = "Help", tint = MaterialTheme.colorScheme.primary)
                                 }
                                 Surface(
-                                    shape = RoundedCornerShape(10.dp), color = PickerGreenBright,
+                                    shape = RoundedCornerShape(50), color = PickerGreenBright,
                                     modifier = Modifier.size(44.dp).testTag(BC.monConfirmSelection.id).clickable { confirmAreaCapture() }
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
@@ -463,37 +465,62 @@ fun WebMonitorScreen(vm: MonitorViewModel) {
                                 }
                             }
                         }
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(2.dp), color = PickerGreenBright)
                     } else {
-                        // ---- Normal Browser controls ----
-                        Column(Modifier.padding(horizontal = 8.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                IconButton(action(BC.monBrowserBack, enabled = true) { if (webView.canGoBack()) webView.goBack() })
-                                IconButton(action(BC.monBrowserForward, enabled = true) { if (webView.canGoForward()) webView.goForward() })
-                                IconButton(action(BC.monBrowserReload) { webView.reload() })
-                                FilterChip(
-                                    selected = desktopMode,
-                                    onClick = {
-                                        desktopMode = !desktopMode
-                                        webView.settings.userAgentString = if (desktopMode) "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" else "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-                                        webView.reload()
-                                    },
-                                    label = { Text("Desktop", style = MaterialTheme.typography.labelSmall) }
-                                )
-                                Spacer(Modifier.weight(1f))
-                                TextButton(onClick = { aiBarOpen = !aiBarOpen }) {
-                                    Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(4.dp)); Text("AI Browser")
+                        // ---- Clean address bar: [back] [url field] [go]  + thin progress bar ----
+                        Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 1.dp) {
+                            Column(Modifier.padding(horizontal = 6.dp, vertical = 4.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    IconButton(onClick = { if (webView.canGoBack()) webView.goBack() }, modifier = Modifier.size(40.dp).testTag("mon_btn_back")) {
+                                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", modifier = Modifier.size(22.dp))
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(22.dp),
+                                        color = MaterialTheme.colorScheme.surfaceVariant,
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 10.dp)) {
+                                            Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                            Spacer(Modifier.width(6.dp))
+                                            OutlinedTextField(
+                                                value = urlText,
+                                                onValueChange = { urlText = it },
+                                                singleLine = true,
+                                                placeholder = { Text("Search or type URL", style = MaterialTheme.typography.bodySmall) },
+                                                colors = OutlinedTextFieldDefaults.colors(
+                                                    focusedBorderColor = Color.Transparent,
+                                                    unfocusedBorderColor = Color.Transparent,
+                                                    focusedContainerColor = Color.Transparent,
+                                                    unfocusedContainerColor = Color.Transparent
+                                                ),
+                                                textStyle = MaterialTheme.typography.bodySmall,
+                                                modifier = Modifier.weight(1f).testTag("mon_url_input")
+                                            )
+                                            if (urlText.isNotBlank()) {
+                                                IconButton(onClick = { urlText = "" }, modifier = Modifier.size(28.dp)) {
+                                                    Icon(Icons.Default.Clear, contentDescription = "Clear", modifier = Modifier.size(16.dp))
+                                                }
+                                            }
+                                            TextButton(
+                                                onClick = { webView.loadUrl(normalizeBrowserUrl(urlText)) },
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                                modifier = Modifier.testTag(BC.monBrowserGo.id)
+                                            ) { Text("Go", fontWeight = FontWeight.Bold) }
+                                        }
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            desktopMode = !desktopMode
+                                            webView.settings.userAgentString = if (desktopMode) "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" else "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+                                            webView.reload()
+                                        },
+                                        modifier = Modifier.size(40.dp).testTag("mon_btn_desktop")
+                                    ) {
+                                        Icon(if (desktopMode) Icons.Default.PhoneAndroid else Icons.Default.Computer, contentDescription = "Desktop mode", modifier = Modifier.size(20.dp), tint = if (desktopMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
                                 }
+                                if (progress in 1..99) LinearProgressIndicator(progress = { progress / 100f }, modifier = Modifier.fillMaxWidth().height(2.dp))
                             }
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                OutlinedTextField(
-                                    value = urlText, onValueChange = { urlText = it },
-                                    singleLine = true, modifier = Modifier.weight(1f).testTag("mon_url_input"),
-                                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
-                                )
-                                PrimaryButton(action(BC.monBrowserGo) { webView.loadUrl(normalizeBrowserUrl(urlText)) }, textOverride = "Go")
-                            }
-                            if (progress in 1..99) LinearProgressIndicator(progress = { progress / 100f }, modifier = Modifier.fillMaxWidth())
                         }
                     }
 
@@ -510,106 +537,101 @@ fun WebMonitorScreen(vm: MonitorViewModel) {
                     }
 
                     if (selectMode) {
-                        // ---- Screenshot 2: green action buttons ----
+                        // ---- Bottom action bar (WebAlert-style): status line, pick actions, draw area, confirm ----
                         Surface(tonalElevation = 3.dp, color = MaterialTheme.colorScheme.surface) {
-                            Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                                     Text(
-                                        if (selectedItems.size == 1) "1 element selected" else "${selectedItems.size} elements selected",
+                                        when {
+                                            selectedItems.size == 1 -> "1 element selected"
+                                            selectedItems.size > 1 -> "${selectedItems.size} elements selected"
+                                            areaLabel.isNotBlank() -> "Area $areaLabel px"
+                                            else -> "Tap an element on the page, or draw an area"
+                                        },
                                         style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = PickerGreenBright
                                     )
-                                    Row {
-                                        TextButton(onClick = { evalJs("window.__aether && window.__aether.undo()") { selectedItems = parseSelectorPayload(it) } }) { Text("Undo", style = MaterialTheme.typography.labelSmall) }
-                                        TextButton(onClick = { evalJs("window.__aether && window.__aether.clear()") { selectedItems = emptyList() } }) { Text("Clear", style = MaterialTheme.typography.labelSmall) }
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        TextButton(onClick = { evalJs("window.__aether && window.__aether.undo()") { selectedItems = parseSelectorPayload(it) } }, contentPadding = PaddingValues(horizontal = 6.dp)) { Text("Undo", style = MaterialTheme.typography.labelSmall) }
+                                        TextButton(onClick = { evalJs("window.__aether && window.__aether.clear()") { selectedItems = emptyList(); areaLabel = "" } }, contentPadding = PaddingValues(horizontal = 6.dp)) { Text("Clear", style = MaterialTheme.typography.labelSmall) }
                                     }
                                 }
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                // Expand selection · Include similar · Choose this (only when something is picked)
+                                if (selectedItems.isNotEmpty() || areaLabel.isNotBlank()) {
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        PickerActionChip(Icons.Default.UnfoldMore, s("expand"), BC.monExpand.id, Modifier.weight(1f)) {
+                                            evalJs("(window.__aether ? window.__aether.expandSelection() : '{\"selected\":[]}')") { res -> applySelectionJson(res) }
+                                        }
+                                        PickerActionChip(Icons.Default.LibraryAdd, s("similar"), BC.monSimilar.id, Modifier.weight(1f)) {
+                                            evalJs("(window.__aether ? window.__aether.commitSimilar() : '{\"selected\":[]}')") { res -> applySelectionJson(res) }
+                                        }
+                                        PickerActionChip(Icons.Default.Check, s("choose"), BC.monChooseThis.id, Modifier.weight(1f)) {
+                                            evalJs("(window.__aether ? window.__aether.chooseThis() : '{\"selected\":[]}')") { res -> applySelectionJson(res) }
+                                        }
+                                    }
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
                                     FilterChip(
                                         selected = boxMode,
                                         onClick = {
                                             boxMode = !boxMode
                                             evalJs("window.__aether && window.__aether.enableBox(${boxMode});")
                                         },
-                                        label = { Text(if (boxMode) "Area Box: ON (drag on page)" else "Draw Area Box") },
+                                        label = { Text(if (boxMode) "Drag a box on the page" else "Draw area", style = MaterialTheme.typography.labelSmall) },
                                         modifier = Modifier.testTag("monBoxModeChip")
                                     )
-                                    Text(
-                                        if (areaLabel.isNotBlank()) "Area: $areaLabel px" else "Drag a rectangle around the content you want to capture",
-                                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f)
-                                    )
-                                }
-                                // ---- Expandable capture area controls: +/- size, grow / shrink the selected area ----
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                                    OutlinedButton(
-                                        onClick = { evalJs("window.__aether && window.__aether.growArea()") { res -> applyAreaJson(res) } },
-                                        contentPadding = PaddingValues(horizontal = 6.dp), modifier = Modifier.weight(1f).testTag("monAreaPlus")
-                                    ) { Text("➕ Larger area", style = MaterialTheme.typography.labelSmall) }
-                                    OutlinedButton(
-                                        onClick = { evalJs("window.__aether && window.__aether.shrinkArea()") { res -> applyAreaJson(res) } },
-                                        contentPadding = PaddingValues(horizontal = 6.dp), modifier = Modifier.weight(1f).testTag("monAreaMinus")
-                                    ) { Text("➖ Smaller area", style = MaterialTheme.typography.labelSmall) }
-                                }
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                                    TextButton(onClick = { evalJs("window.__aether && window.__aether.changeAreaScale(-1)") { res -> applyAreaJson(res) } }, modifier = Modifier.testTag("monAreaStepMinus")) { Text("– step", style = MaterialTheme.typography.labelSmall) }
-                                    Text("Step: ${areaStep}px", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    TextButton(onClick = { evalJs("window.__aether && window.__aether.changeAreaScale(1)") { res -> applyAreaJson(res) } }, modifier = Modifier.testTag("monAreaStepPlus")) { Text("+ step", style = MaterialTheme.typography.labelSmall) }
+                                    if (areaLabel.isNotBlank()) {
+                                        IconButton(onClick = { evalJs("window.__aether && window.__aether.shrinkArea()") { res -> applyAreaJson(res) } }, modifier = Modifier.size(36.dp).testTag("monAreaMinus")) { Icon(Icons.Default.Remove, contentDescription = "Smaller area", modifier = Modifier.size(18.dp)) }
+                                        Text("$areaLabel px", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        IconButton(onClick = { evalJs("window.__aether && window.__aether.growArea()") { res -> applyAreaJson(res) } }, modifier = Modifier.size(36.dp).testTag("monAreaPlus")) { Icon(Icons.Default.Add, contentDescription = "Larger area", modifier = Modifier.size(18.dp)) }
+                                    }
                                     Spacer(Modifier.weight(1f))
-                                    TextButton(onClick = { evalJs("window.__aether && window.__aether.clearArea()") { res -> applyAreaJson(res); areaLabel = "" } }) { Text("Reset area", style = MaterialTheme.typography.labelSmall) }
-                                }
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
                                     Button(
-                                        onClick = {
-                                            evalJs("(window.__aether ? window.__aether.expandSelection() : '{\"selected\":[]}')") { res -> applySelectionJson(res) }
-                                        },
-                                        colors = ButtonDefaults.buttonColors(containerColor = PickerGreen, contentColor = Color.White),
-                                        shape = RoundedCornerShape(8.dp),
-                                        modifier = Modifier.weight(1f).height(44.dp).testTag(BC.monExpand.id)
-                                    ) { Text(s("expand"), fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelMedium) }
-                                    Button(
-                                        onClick = {
-                                            evalJs("(window.__aether ? window.__aether.shrinkElementSelection() : '{\"selected\":[]}')") { res -> applySelectionJson(res) }
-                                        },
-                                        colors = ButtonDefaults.buttonColors(containerColor = PickerGreen, contentColor = Color.White),
-                                        shape = RoundedCornerShape(8.dp),
-                                        modifier = Modifier.weight(1f).height(44.dp).testTag(BC.monShrink.id)
-                                    ) { Text("SHRINK", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelMedium) }
+                                        onClick = { confirmAreaCapture() },
+                                        enabled = selectedItems.isNotEmpty() || areaLabel.isNotBlank(),
+                                        modifier = Modifier.height(40.dp).testTag("monBottomConfirm"),
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = ButtonDefaults.buttonColors(containerColor = PickerGreenBright, contentColor = Color.White)
+                                    ) {
+                                        Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Confirm", fontWeight = FontWeight.Bold)
+                                    }
                                 }
-
-                                Button(
-                                    onClick = {
-                                        evalJs("(window.__aether ? window.__aether.commitSimilar() : '{\"selected\":[]}')") { res -> applySelectionJson(res) }
-                                    },
-                                    colors = ButtonDefaults.buttonColors(containerColor = PickerGreen, contentColor = Color.White),
-                                    shape = RoundedCornerShape(8.dp),
-                                    modifier = Modifier.fillMaxWidth().height(44.dp).testTag(BC.monSimilar.id)
-                                ) { Text(s("similar"), fontWeight = FontWeight.SemiBold) }
-
-                                Button(
-                                    onClick = {
-                                        evalJs("(window.__aether ? window.__aether.chooseThis() : '{\"selected\":[]}')") { res -> applySelectionJson(res) }
-                                    },
-                                    colors = ButtonDefaults.buttonColors(containerColor = PickerGreenBright, contentColor = Color.White),
-                                    shape = RoundedCornerShape(8.dp),
-                                    modifier = Modifier.fillMaxWidth().height(44.dp).testTag(BC.monChooseThis.id)
-                                ) { Text(s("choose"), fontWeight = FontWeight.SemiBold) }
                             }
                         }
                     } else {
-                        // ---- Normal browser action row + AI browser bar ----
+                        // ---- Normal browser action row (compact) + AI browser bar ----
                         Surface(tonalElevation = 2.dp) {
-                            Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    PrimaryButton(action(BC.monSelectArea) { enterSelectMode() })
-                                    SecondaryButton(
-                                        action(BC.monCheckBrowserDom, enabled = busy == null) {
+                            Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Button(
+                                        onClick = { enterSelectMode() },
+                                        modifier = Modifier.weight(1f).height(42.dp).testTag(BC.monSelectArea.id),
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = ButtonDefaults.buttonColors(containerColor = PickerGreenBright, contentColor = Color.White)
+                                    ) {
+                                        Icon(Icons.Default.TouchApp, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(s("select_area"), fontWeight = FontWeight.Bold)
+                                    }
+                                    IconButton(
+                                        onClick = { aiBarOpen = !aiBarOpen },
+                                        modifier = Modifier.size(42.dp).testTag("mon_btn_ai")
+                                    ) {
+                                        Icon(Icons.Default.AutoAwesome, contentDescription = "AI browse", tint = if (aiBarOpen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    IconButton(
+                                        onClick = {
                                             evalJs("document.documentElement.outerHTML") { html ->
                                                 val site = sites.firstOrNull { it.id == selectedSiteId } ?: sites.firstOrNull { currentUrl.startsWith(it.url.trimEnd('/')) }
                                                 if (html.isBlank()) vm.showLocalHint("Page HTML not ready yet") else if (site != null) vm.checkViaBrowserDom(site.id, html) else vm.saveBrowserHtmlAsSite(currentUrl, html)
                                             }
                                         },
-                                        textOverride = "DOM Check Here"
-                                    )
-                                    SecondaryButton(action(BC.monAddSite) { addSiteOpen = true })
+                                        enabled = busy == null,
+                                        modifier = Modifier.size(42.dp).testTag(BC.monCheckBrowserDom.id)
+                                    ) {
+                                        Icon(Icons.Default.FactCheck, contentDescription = "DOM check here", tint = MaterialTheme.colorScheme.primary)
+                                    }
                                 }
                                 lastSummary?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                                 if (aiBarOpen) {
@@ -649,6 +671,7 @@ fun WebMonitorScreen(vm: MonitorViewModel) {
                         }
                     }
                 }
+
             } else if (tab == 1) {
                 // ---- Monitors tab ----
                 LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -814,6 +837,33 @@ private fun CheckboxSettingRow(label: String, checked: Boolean, onChange: (Boole
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(label, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
             Checkbox(checked = checked, onCheckedChange = onChange, modifier = Modifier.testTag("${tag}_box"))
+        }
+    }
+}
+
+/** Bottom-bar action chip used inside the area picker (Expand / Similar / Choose this). */
+@Composable
+private fun PickerActionChip(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    tag: String,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = PickerGreenBright.copy(alpha = 0.14f),
+        border = androidx.compose.foundation.BorderStroke(1.dp, PickerGreenBright),
+        modifier = modifier.height(40.dp).testTag(tag).clickable { onClick() }
+    ) {
+        Row(
+            Modifier.fillMaxSize().padding(horizontal = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Icon(icon, contentDescription = label, tint = PickerGreenBright, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(4.dp))
+            Text(label, color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
         }
     }
 }

@@ -10,7 +10,10 @@ import com.aether.controlcenter.network.IpCountryInfo
 import com.aether.controlcenter.network.ProxyEngineState
 import com.aether.controlcenter.network.ProxySourceMode
 import com.aether.controlcenter.network.TimezoneSpoofer
+import com.aether.controlcenter.util.appJson
 import kotlinx.coroutines.flow.*
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlinx.coroutines.launch
 
 class VpnFrontViewModel(private val graphRef: AppGraph) : BaseVm(graphRef) {
@@ -20,7 +23,11 @@ class VpnFrontViewModel(private val graphRef: AppGraph) : BaseVm(graphRef) {
     val ipInfo: StateFlow<IpCountryInfo> = graph.ipIntel.info
     val tzState: StateFlow<TimezoneSpoofer.TzState> = graph.timezoneSpoofer.state
 
-    private val _options = MutableStateFlow(EngineId.entries.associate { it to EngineOptions() })
+    private val prefs = graphRef.publicContext.getSharedPreferences("aether_vpn_front", Context.MODE_PRIVATE)
+
+    // Per-engine settings are persisted (JSON in SharedPreferences) so the single power button
+    // always reconnects with the protocol + exit location + key the user configured.
+    private val _options = MutableStateFlow(loadOptions())
     val options: StateFlow<Map<EngineId, EngineOptions>> = _options.asStateFlow()
 
     /** Key of the engine currently starting/stopping (for spinners). Null when idle. */
@@ -41,35 +48,90 @@ class VpnFrontViewModel(private val graphRef: AppGraph) : BaseVm(graphRef) {
     private val _vpnPending = MutableStateFlow<Pair<EngineId, EngineOptions>?>(null)
     val vpnPending: StateFlow<Pair<EngineId, EngineOptions>?> = _vpnPending
 
-    private val prefs = graphRef.publicContext.getSharedPreferences("aether_vpn_front", Context.MODE_PRIVATE)
     private val _connectionMode = MutableStateFlow(prefs.getString("connection_mode", "VPN") ?: "VPN") // VPN by default; PROXY only when user chooses
     val connectionMode: StateFlow<String> = _connectionMode.asStateFlow()
 
-    private val _selectedEngine = MutableStateFlow(EngineId.AETHER)
+    private val _selectedEngine = MutableStateFlow(
+        runCatching { EngineId.valueOf(prefs.getString("selected_engine", "AETHER") ?: "AETHER") }.getOrDefault(EngineId.AETHER)
+    )
     val selectedEngine: StateFlow<EngineId> = _selectedEngine.asStateFlow()
+    /** Public context for the settings sheet (persistence helpers). */
+    val appContext: Context get() = graphRef.publicContext
 
     /** Generation counters so a newer toggle always wins over a slow in-flight start. */
     private var vpnGen = 0
     private var proxyGen = 0
 
-    fun setSelectedEngine(e: EngineId) { _selectedEngine.value = e }
+    fun setSelectedEngine(e: EngineId) {
+        _selectedEngine.value = e
+        prefs.edit().putString("selected_engine", e.name).commit()
+    }
 
-    /**
-     * Selects the default mode (used by the System VPN / Proxy Only mode chips).
-     * Switching the selected mode does NOT connect or disconnect anything — the two transports are
-     * started and stopped by their own dedicated buttons (circular VPN power button / Proxy button).
-     */
-    fun setConnectionMode(mode: String) {
-        val m = if (mode.uppercase() == "PROXY") "PROXY" else "VPN"
-        _connectionMode.value = m
-        prefs.edit().putString("connection_mode", m).apply()
+    // ---- Persistence of per-engine settings ----
+    // kotlinx.serialization (the data class is @Serializable) is used instead of reflection:
+    // a missing field falls back to its default and new fields never break an old save file.
+    private fun loadOptions(): Map<EngineId, EngineOptions> {
+        val raw = prefs.getString("engine_options_json", null)
+        val parsed = runCatching {
+            if (raw.isNullOrBlank()) emptyMap() else {
+                val root = appJson.parseToJsonElement(raw).jsonObject
+                val out = LinkedHashMap<EngineId, EngineOptions>()
+                for (eng in EngineId.entries) {
+                    val o = root[eng.name]?.jsonObject ?: continue
+                    out[eng] = runCatching { appJson.decodeFromJsonElement(EngineOptions.serializer(), o) }
+                        .getOrElse { EngineOptions() }
+                }
+                out
+            }
+        }.getOrDefault(emptyMap())
+        return EngineId.entries.associate { it to (parsed[it] ?: EngineOptions()) }
+    }
+
+    private fun persistOptions() {
+        runCatching {
+            val root = buildJsonObject {
+                EngineId.entries.forEach { eng ->
+                    val o = _options.value[eng] ?: return@forEach
+                    put(eng.name, appJson.encodeToJsonElement(EngineOptions.serializer(), o))
+                }
+            }
+            prefs.edit().putString("engine_options_json", root.toString()).commit()
+        }
+    }
+
+    fun updateOptions(engine: EngineId, transform: (EngineOptions) -> EngineOptions) {
+        _options.value = _options.value + (engine to transform(_options.value[engine] ?: EngineOptions()))
+        persistOptions()
+    }
+
+    /** One exit-location pick that works for whichever protocol is selected (and every protocol). */
+    fun setExitLocation(loc: String) {
+        val norm = com.aether.controlcenter.network.AetherArgs.normalizeExitLoc(loc).removePrefix("!")
+        EngineId.entries.forEach { eng ->
+            updateOptions(eng) { o -> clearExit(o).copy(exitLoc = norm) }
+        }
+    }
+
+    /** Per-engine exit pick (does not touch the other protocols). */
+    fun setExitLocation(engine: EngineId, loc: String) {
+        val norm = com.aether.controlcenter.network.AetherArgs.normalizeExitLoc(loc).removePrefix("!")
+        updateOptions(engine) { o -> clearExit(o).copy(exitLoc = norm) }
+    }
+
+    private fun clearExit(o: EngineOptions): EngineOptions = o.copy(
+        exitLoc = "", aetherExitLoc = "", region = "", torExitNodes = ""
+    )
+
+    /** Effective exit country of the selected engine (what the home card shows). */
+    fun exitLocationOf(engine: EngineId): String {
+        val o = _options.value[engine] ?: EngineOptions()
+        return o.exitLoc.ifBlank { o.aetherExitLoc.removePrefix("!") }.ifBlank { o.region }.ifBlank { o.torExitNodes.removePrefix("{").removeSuffix("}") }
     }
 
     /** Hard stop everything: system VPN, TUN, native engines, manual app proxy, and restore timezone. */
     fun stopAllAndVpn() {
         vpnGen++
         proxyGen++
-        // Immediate, synchronous teardown — no waiting on coroutines so the UI reacts on the same tap.
         runCatching { AetherVpnService.stopService(graphRef.publicContext) }
         runCatching { graphRef.multiEngine.emergencyStopAllSync() }
         runCatching { graphRef.timezoneSpoofer.onTunnelStopped() }
@@ -85,17 +147,16 @@ class VpnFrontViewModel(private val graphRef: AppGraph) : BaseVm(graphRef) {
     }
 
     /**
-     * VPN power button. Toggles ONLY the System VPN:
-     *  - if VPN is connected / connecting → stop the VPN immediately (single tap).
-     *  - if VPN is off → start it with the selected engine.
-     * It never starts or stops Proxy-Only mode.
+     * The single home power button. Toggles ONLY the System VPN:
+     *  - if VPN is connected / connecting → stop the VPN immediately.
+     *  - if VPN is off → start it with the selected engine + saved settings.
      */
     fun toggleMainPower() {
         val vpnOn = vpnState.value.connected || vpnState.value.connecting || _vpnBusy.value
         if (vpnOn) stopVpnNow() else connectVpn(_selectedEngine.value)
     }
 
-    /** Stops ONLY the System VPN (immediate). Proxy-Only mode is left untouched if it is not involved. */
+    /** Stops ONLY the System VPN (immediate). */
     fun stopVpnNow() {
         vpnGen++
         _vpnBusy.value = false
@@ -112,12 +173,7 @@ class VpnFrontViewModel(private val graphRef: AppGraph) : BaseVm(graphRef) {
         }
     }
 
-    /**
-     * Proxy-mode button. Toggles ONLY Proxy-Only mode (local SOCKS5, no System VPN):
-     *  - if a proxy engine is running / starting → stop it immediately.
-     *  - otherwise → start the selected engine as a SOCKS5 proxy.
-     * It never starts or stops the System VPN.
-     */
+    /** Proxy-mode switch. Toggles ONLY Proxy-Only mode (local SOCKS5, no System VPN). */
     fun toggleProxyMode() {
         val proxyOn = proxyBusy.value || engineStates.value.values.any { it.running || it.starting }
         if (proxyOn) stopProxyNow() else connectProxy(_selectedEngine.value)
@@ -135,10 +191,6 @@ class VpnFrontViewModel(private val graphRef: AppGraph) : BaseVm(graphRef) {
             show("Proxy stopped")
             checkIp(true)
         }
-    }
-
-    fun updateOptions(engine: EngineId, transform: (EngineOptions) -> EngineOptions) {
-        _options.value = _options.value + (engine to transform(_options.value[engine] ?: EngineOptions()))
     }
 
     fun checkIp(force: Boolean = true) {
@@ -172,6 +224,16 @@ class VpnFrontViewModel(private val graphRef: AppGraph) : BaseVm(graphRef) {
         }
     }
 
+    /**
+     * Selects the default transport (VPN / PROXY) without connecting or disconnecting anything.
+     * Kept for compatibility with the mode chips; the home screen no longer needs it.
+     */
+    fun setConnectionMode(mode: String) {
+        val m = if (mode.uppercase() == "PROXY") "PROXY" else "VPN"
+        _connectionMode.value = m
+        prefs.edit().putString("connection_mode", m).apply()
+    }
+
     /** Proxy Only: start a local SOCKS5 engine. Does NOT touch the System VPN. */
     fun connectProxy(engine: EngineId) {
         if (_proxyBusy.value) return
@@ -179,7 +241,7 @@ class VpnFrontViewModel(private val graphRef: AppGraph) : BaseVm(graphRef) {
         viewModelScope.launch {
             _proxyBusy.value = true
             _busyEngine.value = engine.key
-            val opts = _options.value[engine] ?: EngineOptions()
+            val opts = graph.multiEngine.applyExitLoc(engine, _options.value[engine] ?: EngineOptions())
             try {
                 val r = graph.multiEngine.start(engine, opts)
                 if (gen != proxyGen) return@launch
@@ -197,7 +259,7 @@ class VpnFrontViewModel(private val graphRef: AppGraph) : BaseVm(graphRef) {
     /** System VPN: start TUN + engine. Does NOT touch Proxy-Only mode (unless the same engine chain must be replaced). */
     fun connectVpn(engine: EngineId) {
         if (_vpnBusy.value) return
-        val opts = _options.value[engine] ?: EngineOptions()
+        val opts = graph.multiEngine.applyExitLoc(engine, _options.value[engine] ?: EngineOptions())
         if (graph.networkManager.needsVpnPermission()) {
             _vpnPending.value = engine to opts
             return
@@ -330,4 +392,53 @@ class VpnFrontViewModel(private val graphRef: AppGraph) : BaseVm(graphRef) {
     }
 
     fun timezoneSpoofEnabled(): Boolean = graph.timezoneSpoofer.enabled
+
+    // ---- Base rule "Iran": bypass Iranian traffic direct (default ON) ----
+    private val _iranBypass = MutableStateFlow(com.aether.controlcenter.network.VpnPrefs.iranBypassEnabled(graphRef.publicContext))
+    val iranBypass: StateFlow<Boolean> = _iranBypass.asStateFlow()
+
+    fun setIranBypass(enabled: Boolean) {
+        com.aether.controlcenter.network.VpnPrefs.setIranBypass(graphRef.publicContext, enabled)
+        com.aether.controlcenter.network.IranBypass.routingEnabled = enabled
+        _iranBypass.value = enabled
+        show(if (enabled) "Iran bypass ON — Iranian traffic goes direct, everything else via VPN" else "Iran bypass OFF — all traffic via VPN")
+    }
+
+    /** Aether identity file status (auto-generated by the native core's --register, or manual). */
+    fun aetherIdentityPath(): String {
+        val dir = java.io.File(graphRef.publicContext.filesDir, "engine-work/${EngineId.AETHER.key}")
+        return java.io.File(dir, "aether-masque.toml").absolutePath
+    }
+
+    fun aetherIdentityExists(): Boolean = java.io.File(aetherIdentityPath()).exists()
+
+    /** Auto key management: runs the native core with --register to provision a fresh WARP identity. */
+    fun registerAetherIdentity(auto: Boolean = true) {
+        viewModelScope.launch {
+            _busyEngine.value = "aether_register"
+            try {
+                val r = graph.multiEngine.registerAetherIdentity()
+                r.onSuccess { show("Aether WARP identity registered ($it)") }
+                    .onFailure { show("Aether key registration failed: ${it.message?.take(160)}") }
+            } finally { _busyEngine.value = null }
+        }
+    }
+
+    /** Manual key management: write a user-supplied identity (masque/wg toml content or access token/team). */
+    fun saveAetherManualKey(identityContent: String) {
+        val dir = java.io.File(graphRef.publicContext.filesDir, "engine-work/${EngineId.AETHER.key}").apply { mkdirs() }
+        runCatching {
+            java.io.File(dir, "aether-masque.toml").writeText(identityContent)
+        }.onSuccess { show("Aether identity saved manually") }
+            .onFailure { show("Could not save identity: ${it.message}") }
+    }
+
+    fun clearAetherIdentity() {
+        val dir = java.io.File(graphRef.publicContext.filesDir, "engine-work/${EngineId.AETHER.key}")
+        runCatching {
+            java.io.File(dir, "aether-masque.toml").delete()
+            java.io.File(dir, "aether-wg.toml").delete()
+        }
+        show("Aether identity cleared — next connect will auto-register a new key")
+    }
 }

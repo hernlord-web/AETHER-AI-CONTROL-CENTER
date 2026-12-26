@@ -5,7 +5,7 @@ Local-first, native **Android (Kotlin + Jetpack Compose + MVVM + Room)** AI cont
 - **Package:** `com.aether.controlcenter`
 - **Min / Target / Compile SDK:** 26 (Android 8.0) / 35 (Android 15) / 35
 - **ABIs:** `arm64-v8a`, `x86_64` (physical modern ARM phones and x86_64 emulators/ChromeOS)
-- **Version:** `1.3.0` (`versionCode = 9`)
+- **Version:** `1.4.0` (`versionCode = 10`)
 
 ---
 
@@ -155,10 +155,10 @@ keytool -genkeypair -v -keystore aether-release.keystore -alias aether \
 Debug and Release use the **same package name** (`com.aether.controlcenter`) and different signing keys, so do not install one over the other without uninstalling first (uninstalling wipes local Room data):
 
 ```bash
-# Install Debug (signed with Android Debug key, versionName 1.3.0-debug)
+# Install Debug (signed with Android Debug key, versionName 1.4.0-debug)
 adb install -r Aether-Debug.apk
 
-# Or clean install Release (signed with release key, versionName 1.3.0)
+# Or clean install Release (signed with release key, versionName 1.4.0)
 adb uninstall com.aether.controlcenter
 adb install Aether-Release.apk
 ```
@@ -210,4 +210,4 @@ Project code is licensed under the **Apache License, Version 2.0** (see `LICENSE
 ## GitHub Repository & Releases
 
 - **Repository:** https://github.com/hernlord-web/AETHER-AI-CONTROL-CENTER
-- **Latest Release (ready-to-install APKs attached):** https://github.com/hernlord-web/AETHER-AI-CONTROL-CENTER/releases/tag/v1.3.0
+- **Latest Release (ready-to-install APKs attached):** https://github.com/hernlord-web/AETHER-AI-CONTROL-CENTER/releases/tag/v1.4.0

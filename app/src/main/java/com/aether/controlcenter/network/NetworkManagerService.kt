@@ -309,7 +309,8 @@ class NetworkManagerService(
 
         override suspend fun getConfiguration(configurationId: String?): String {
             val (_, plain) = selectedServer(configurationId)
-            return XrayConfigBuilder.buildClientConfig(plain, settingsFlow.first().socksPort)
+            val iranOn = VpnPrefs.iranBypassEnabled(context)
+            return XrayConfigBuilder.buildClientConfig(plain, settingsFlow.first().socksPort, iranDirect = iranOn, iranCidrs = if (iranOn) IranBypass.cidrs(context) else emptyList())
         }
 
         override suspend fun testConnection(configurationId: String?): Result<TestOutcome> = runCatching {
@@ -365,7 +366,8 @@ class NetworkManagerService(
         override suspend fun getConfiguration(configurationId: String?): String = getConfigurationInner(configurationId)
         private suspend fun getConfigurationInner(configurationId: String?): String {
             val (_, plain) = selectedServer(configurationId)
-            return XrayConfigBuilder.buildClientConfig(plain, settingsFlow.first().socksPort)
+            val iranOn = VpnPrefs.iranBypassEnabled(context)
+            return XrayConfigBuilder.buildClientConfig(plain, settingsFlow.first().socksPort, iranDirect = iranOn, iranCidrs = if (iranOn) IranBypass.cidrs(context) else emptyList())
         }
 
         override suspend fun testConnection(configurationId: String?): Result<TestOutcome> =

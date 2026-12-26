@@ -107,7 +107,7 @@ object XrayConfigBuilder {
     private val prettyJson = appJson
 
     /** Build full Xray config with local SOCKS5 on 127.0.0.1:10808 (UDP enabled) + private-IP direct routing. */
-    fun buildClientConfig(server: PlainServer, socksPort: Int = 10808, resolveServerIp: Boolean = false): String {
+    fun buildClientConfig(server: PlainServer, socksPort: Int = 10808, resolveServerIp: Boolean = false, iranDirect: Boolean = false, iranCidrs: List<String> = emptyList()): String {
         val root = buildJsonObject {
             put("log", buildJsonObject { put("loglevel", "warning") })
             put("dns", buildJsonObject {
@@ -146,7 +146,7 @@ object XrayConfigBuilder {
                 })
             }
             putJsonObject("routing") {
-                put("domainStrategy", "AsIs")
+                put("domainStrategy", "IPIfNonMatch")
                 putJsonArray("rules") {
                     add(buildJsonObject {
                         put("type", "field")
@@ -159,6 +159,24 @@ object XrayConfigBuilder {
                             add(JsonPrimitive("169.254.0.0/16"))
                         }
                     })
+                    if (iranDirect) {
+                        // Base rule Iran: .ir domains + Iranian CIDRs go direct (local ISP), bypassing the tunnel.
+                        add(buildJsonObject {
+                            put("type", "field")
+                            put("outboundTag", "direct")
+                            putJsonArray("domain") {
+                                add(JsonPrimitive("domain:ir"))
+                                add(JsonPrimitive("domain:xn--mgba3a4f16a"))
+                            }
+                        })
+                        if (iranCidrs.isNotEmpty()) {
+                            add(buildJsonObject {
+                                put("type", "field")
+                                put("outboundTag", "direct")
+                                putJsonArray("ip") { iranCidrs.forEach { add(JsonPrimitive(it)) } }
+                            })
+                        }
+                    }
                 }
             }
         }

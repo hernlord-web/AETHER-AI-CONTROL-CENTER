@@ -54,6 +54,7 @@ enum class EngineId(val key: String, val title: String, val defaultSocksPort: In
     }
 }
 
+@kotlinx.serialization.Serializable
 data class EngineOptions(
     val transport: String = "masque",       // Aether: masque, masque_h2, wg, gool, gool_classic, mim
     val peer: String = "",                   // Aether: optional host:port; AnyTLS: optional host:port
@@ -67,13 +68,45 @@ data class EngineOptions(
     // Tor: direct, obfs4, meek, snowflake, custom
     val torMode: String = "obfs4",
     val torCustomBridges: String = "",
+    val torExitNodes: String = "",           // Tor: exit location, e.g. "{DE}" (empty = any)
     // sing-box / AnyTLS profile: share links or sing-box JSON
     val singBoxLinks: String = "",
     val singBoxProtocol: String = "auto",    // auto, outline, hysteria2, tuic, anytls, vless, trojan, vmess, shadowsocks, ssh, wireguard
     val outlineTransport: String = "split:3|tlsfrag:5",
     val password: String = "",
     // PNIFOX Core mode: native_masque, mim, foreign_ip
-    val pnifoxMode: String = "native_masque"
+    val pnifoxMode: String = "native_masque",
+    /** A single "exit location" preference that exists for every engine (maps to each core's own flag). */
+    val exitLoc: String = "",
+
+    // ---- Aether per-protocol settings (all map to real native core flags) ----
+    // --exit-loc: "DE" allows only DE, "!IR,RU" blocks those, "" = any. Aether refuses tunnels
+    // whose exit country does not match, so the exit location really changes.
+    val aetherExitLoc: String = "",
+    // Key / Zero Trust management: team name for WARP for organizations (empty = consumer WARP).
+    val aetherTeam: String = "",
+    val aetherAccessId: String = "",
+    val aetherAccessSecret: String = "",
+    val aetherAccessToken: String = "",
+    val aetherAccessEmail: String = "",
+    // --dns: resolvers inside the tunnel, "1.1.1.1,1.0.0.1" default.
+    val aetherDns: String = "",
+    // --masque-sni: server names for MASQUE ClientHello (auto / name list).
+    val aetherMasqueSni: String = "",
+    // --fragment: fragment ClientHello (helps with Iranian DPI).
+    val aetherFragment: Boolean = true,
+    // --noize: off | light | firewall | balanced | gfw | aggressive | "" (default).
+    val aetherNoize: String = "",
+    // --opener: auto | stun | quic-v2 | off.
+    val aetherOpener: String = "",
+    // --handshake-via: CC (e.g. DE) or socks5://host:port — move H3 handshake abroad.
+    val aetherHandshakeVia: String = "",
+    // --nat64: auto | country list | /96 prefix | off (gool inner hop location).
+    val aetherNat64: String = "",
+    // --scan: turbo | balanced | thorough | verified | ironclad.
+    val aetherScan: String = "turbo",
+    // Manual key file override: when set, --masque-config / --wg-config point at this identity file.
+    val aetherIdentityFile: String = ""
 )
 
 data class EngineUiState(
@@ -139,6 +172,15 @@ class MultiEngineManager(private val context: Context) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val opMutex = Mutex()
+
+    init {
+        runCatching { IranBypass.prepare(context) }
+    }
+
+    private fun syncIranRule() {
+        val on = VpnPrefs.iranBypassEnabled(context)
+        IranBypass.routingEnabled = on
+    }
     private val startGeneration = java.util.concurrent.atomic.AtomicInteger(0)
     private val processes = LinkedHashMap<String, MutableList<Process>>()
     private val ptSessions = HashMap<String, MutableList<TorRuntime.PtSession>>()
@@ -157,6 +199,45 @@ class MultiEngineManager(private val context: Context) {
     @Volatile private var activeChainMembers: List<String> = emptyList()
     @Volatile private var currentVpnChainMembers: List<String> = emptyList()
     @Volatile var onAllStopped: (() -> Unit)? = null
+
+    /**
+     * Collapses the single "exit location" preference onto each engine's native option so every
+     * protocol honours the same country pick:
+     *  - Aether → --exit-loc, Psiphon → region, PNIFOX → -country, Opera → region (EU/AM/AS/SE),
+     *    sing-box / AnyTLS → region (node tag filter), Tor → exit nodes list.
+     */
+    fun applyExitLoc(engine: EngineId, o: EngineOptions): EngineOptions {
+        val loc = o.exitLoc.trim().uppercase()
+        if (loc.isBlank()) return o
+        return when (engine) {
+            EngineId.AETHER -> if (o.aetherExitLoc.isBlank()) o.copy(aetherExitLoc = loc) else o
+            EngineId.PSIPHON ->
+                if (o.region.isBlank()) o.copy(region = loc) else o
+            EngineId.PNIFOX_CORE ->
+                // PNIFOX requests a country in Foreign-IP mode; other modes cannot pick a country,
+                // so promote the mode automatically instead of silently ignoring the pick.
+                if (o.region.isBlank()) o.copy(region = loc, pnifoxMode = if (o.pnifoxMode.equals("foreign_ip", true)) o.pnifoxMode else "foreign_ip") else o
+            EngineId.SINGBOX, EngineId.ANYTLS ->
+                if (o.region.isBlank()) o.copy(region = loc) else o
+            EngineId.OPERA_VPN -> if (o.region.isBlank()) o.copy(region = operaRegion(loc)) else o
+            EngineId.TOR -> if (o.torExitNodes.isBlank() && loc != "IR") o.copy(torExitNodes = "{$loc}") else o
+            else -> o
+        }
+    }
+
+    /** Opera Surfeasy only has four regions; map a country code to the closest one. */
+    fun operaRegion(loc: String): String = when (loc.trim().uppercase()) {
+        "US", "CA", "AM", "BR", "MX", "AR", "CL", "CO" -> "AM"
+        "JP", "SG", "AS", "KR", "HK", "IN", "AU", "CN", "TW", "ID", "MY", "TH", "VN", "PH" -> "AS"
+        "SE" -> "SE"
+        else -> "EU"
+    }
+
+    /**
+     * True when this engine can honour an exit-country choice at all (Lantern has no such switch;
+     * every other core does, either natively or by promoting a mode).
+     */
+    fun supportsExitLocation(engine: EngineId): Boolean = engine != EngineId.LANTERN
 
     private val _states = MutableStateFlow(EngineId.entries.associate { it.key to EngineUiState(it.key, socksPort = it.defaultSocksPort) })
     val states: StateFlow<Map<String, EngineUiState>> = _states.asStateFlow()
@@ -356,6 +437,7 @@ class MultiEngineManager(private val context: Context) {
         startInternal(engine, options, keepSystemVpn = false)
 
     private suspend fun startInternal(engine: EngineId, options: EngineOptions, keepSystemVpn: Boolean): Result<EngineUiState> = withContext(Dispatchers.IO) {
+        syncIranRule()
         opMutex.withLock {
             try {
                 // Stop old TUN before replacing its backend so device traffic never blackholes on a dead port.
@@ -396,7 +478,7 @@ class MultiEngineManager(private val context: Context) {
                     }
                     if (idx > 0) synchronized(this) { upstreamEngineOf[hop.key] = sequence[idx - 1].key }
 
-                    val hopOpts = if (hop == engine) options.copy(chainUpstream = hopUpstream) else EngineOptions(chainUpstream = hopUpstream)
+                    val hopOpts = if (hop == engine) applyExitLoc(hop, options.copy(chainUpstream = hopUpstream)) else EngineOptions(chainUpstream = hopUpstream)
                     val hopRes = startSingleHop(hop, hopOpts, isExit, chainSummary)
                     if (startGeneration.get() != myGen) throw IllegalStateException("Stopped by user")
                     hopRes.onFailure { e ->
@@ -448,31 +530,38 @@ class MultiEngineManager(private val context: Context) {
             return waitForSocksAndHttps(engine, proc, port, timeoutMs)
         }
 
+        /**
+         * Start order and timeouts are tuned so a broken/dead hop does not eat the whole connect
+         * window: the fastest engines go first and later fallbacks get shorter budgets.
+         */
+        fun timeoutFor(e: EngineId): Long = when (e) {
+            EngineId.AETHER -> 75_000L
+            EngineId.PSIPHON -> 110_000L
+            EngineId.SHARD -> 60_000L
+            EngineId.LANTERN -> 75_000L
+            EngineId.TOR -> 70_000L
+            EngineId.SINGBOX, EngineId.ANYTLS -> 60_000L
+            EngineId.PNIFOX_CORE -> 70_000L
+            EngineId.OPERA_VPN -> 60_000L
+        }
+
         return try {
             when (engine) {
                 EngineId.AETHER -> {
                     val exe = nativeExe(engine.binaryName)
-                    val t = options.transport.lowercase()
-                    val args = mutableListOf(exe.absolutePath)
-                    when (t) {
-                        "wg", "wireguard" -> args.add("--wg")
-                        "gool" -> args.add("--gool")
-                        "gool_classic" -> args.add("--gool-classic")
-                        "mim" -> args.add("--mim")
-                        else -> {
-                            args.add("--masque")
-                            if (t == "masque_h2" || t == "h2") args.add("--h2")
-                        }
+                    val iranOn = VpnPrefs.iranBypassEnabled(context)
+                    val iranList = if (iranOn) IranBypass.cidrs(context) else emptyList()
+                    val args = AetherArgs.build(
+                        exe = exe.absolutePath, port = port, workDir = workDir.absolutePath,
+                        options = options, iranDirect = iranOn, iranCidrs = iranList, upstreamUrl = upstreamUrl
+                    )
+                    AetherArgs.normalizeExitLoc(options.aetherExitLoc).takeIf { it.isNotEmpty() }?.let {
+                        log(engine, "Aether exit-loc=$it (tunnel refused unless exit matches)")
                     }
-                    args.addAll(listOf("--scan", "turbo", "--bind", "127.0.0.1:$port",
-                        "--config", File(workDir, "aether-wg.toml").absolutePath,
-                        "--masque-config", File(workDir, "aether-masque.toml").absolutePath))
-                    if (options.peer.isNotBlank()) args.addAll(listOf("--peer", options.peer.trim()))
-                    if (upstreamUrl.isNotBlank()) {
-                        args.addAll(listOf("--upstream", upstreamUrl))
-                        log(engine, "Aether dialing upstream through $upstreamUrl")
-                    }
-                    val (ok, info) = runAndVerify(args, 180_000L)
+                    if (iranOn) log(engine, "Aether base rule Iran: ${iranList.size} CIDRs + .ir routed direct")
+                    if (options.aetherIdentityFile.isNotBlank()) log(engine, "Aether manual identity: ${options.aetherIdentityFile.trim()}")
+                    if (upstreamUrl.isNotBlank()) log(engine, "Aether dialing upstream through $upstreamUrl")
+                    val (ok, info) = runAndVerify(args, timeoutFor(EngineId.AETHER))
                     if (!ok) throw IllegalStateException(info)
                     finishConnected(engine, port, info, exitDetail(engine, isExit, chainSummary))
                 }
@@ -490,7 +579,7 @@ class MultiEngineManager(private val context: Context) {
                     configFile.writeText(buildPsiphonConfigJson(port, workDir, dataRoot, options.region, options.psiphonShape, upstreamUrl.ifBlank { null }))
                     log(engine, "Psiphon shape=${options.psiphonShape} region=${options.region.ifBlank { "auto" }} upstream=${upstreamUrl.ifBlank { "direct" }}")
                     val (ok, info) = runAndVerify(listOf(exe.absolutePath, "-config", configFile.absolutePath,
-                        "-dataRootDirectory", dataRoot.absolutePath, "-serverList", entriesFile.absolutePath), 210_000L)
+                        "-dataRootDirectory", dataRoot.absolutePath, "-serverList", entriesFile.absolutePath), timeoutFor(EngineId.PSIPHON))
                     if (!ok) throw IllegalStateException(info)
                     finishConnected(engine, port, info, exitDetail(engine, isExit, chainSummary))
                 }
@@ -513,7 +602,7 @@ class MultiEngineManager(private val context: Context) {
                         cfgFile.writeText(ShardPoolBuilder.buildClientConfig(chosen, port, upPort))
                         val p = spawnProcess(engine, listOf(exe.absolutePath, "run", "-c", cfgFile.absolutePath), workDir, extraEnv)
                         synchronized(this) { processes.getOrPut(engine.key) { mutableListOf() }.add(p) }
-                        val ready = withContext(Dispatchers.IO) { waitForSocksAndHttps(engine, p, port, 45_000L) }
+                        val ready = withContext(Dispatchers.IO) { waitForSocksAndHttps(engine, p, port, 30_000L) }
                         if (ready.first) {
                             verified = ready.second
                             break
@@ -535,7 +624,7 @@ class MultiEngineManager(private val context: Context) {
                 EngineId.LANTERN -> {
                     require(upstreamUrl.isBlank()) { "Lantern core has no native upstream-chain flag. Use Lantern as an underlay (chain another engine over Lantern) or choose a different chain order." }
                     val exe = nativeExe(engine.binaryName)
-                    val (ok, info) = runAndVerify(listOf(exe.absolutePath, "-socks", "127.0.0.1:$port", "-dir", workDir.absolutePath), 180_000L)
+                    val (ok, info) = runAndVerify(listOf(exe.absolutePath, "-socks", "127.0.0.1:$port", "-dir", workDir.absolutePath), timeoutFor(EngineId.LANTERN))
                     if (!ok) throw IllegalStateException(info)
                     finishConnected(engine, port, info, exitDetail(engine, isExit, chainSummary))
                 }
@@ -551,10 +640,10 @@ class MultiEngineManager(private val context: Context) {
                         synchronized(this) { ptSessions.getOrPut(engine.key) { mutableListOf() }.add(pt) }
                         ptListeners = pt.listeners
                     }
-                    val torrc = TorRuntime.writeTorrc(workDir, port, mode, options.torCustomBridges, ptListeners, upstreamUrl)
+                    val torrc = TorRuntime.writeTorrc(workDir, port, mode, options.torCustomBridges, ptListeners, upstreamUrl, options.torExitNodes)
                     val exe = nativeExe(engine.binaryName)
                     log(engine, "Launching Tor ${if (bridges.isEmpty()) "direct" else mode} mode (upstream=${upstreamUrl.ifBlank { "none" }})")
-                    val (ok, info) = runAndVerify(listOf(exe.absolutePath, "-f", torrc.absolutePath), if (mode == "meek" || mode == "snowflake") 240_000L else 210_000L)
+                    val (ok, info) = runAndVerify(listOf(exe.absolutePath, "-f", torrc.absolutePath), if (mode == "meek" || mode == "snowflake") 150_000L else timeoutFor(EngineId.TOR))
                     if (!ok) throw IllegalStateException(info)
                     finishConnected(engine, port, info, exitDetail(engine, isExit, chainSummary))
                 }
@@ -565,17 +654,18 @@ class MultiEngineManager(private val context: Context) {
                         require(upstreamUrl.isBlank()) { "Outline mobileproxy mode has no generic SOCKS upstream flag. Use Outline as an underlay or choose sing-box mode with detour chaining." }
                         log(engine, "Starting Outline mobileproxy stealth proxy with transport '${options.outlineTransport}'")
                         val (ok, info) = runAndVerify(listOf(exe.absolutePath, "--mode", "outline", "--listen", "127.0.0.1:$port",
-                            "--transport", options.outlineTransport.ifBlank { "split:3|tlsfrag:5" }), 120_000L)
+                            "--transport", options.outlineTransport.ifBlank { "split:3|tlsfrag:5" }), timeoutFor(EngineId.SINGBOX))
                         if (!ok) throw IllegalStateException(info)
                         finishConnected(engine, port, info, exitDetail(engine, isExit, chainSummary))
                     } else {
                         val cfgText = SingBoxProfileBuilder.buildConfig(
                             input = options.singBoxLinks, port = port, defaultProtocol = options.singBoxProtocol,
-                            password = options.password, serverAddress = options.peer, chainUpstream = upstreamUrl
+                            password = options.password, serverAddress = options.peer, chainUpstream = upstreamUrl,
+                            region = options.region
                         )
                         val cfgFile = File(workDir, "singbox-config.json").apply { writeText(cfgText) }
                         log(engine, "Launching sing-box (protocol=${options.singBoxProtocol}, chain=${upstreamUrl.ifBlank { "none" }})")
-                        val (ok, info) = runAndVerify(listOf(exe.absolutePath, "--mode", "singbox", "--config", cfgFile.absolutePath), 150_000L)
+                        val (ok, info) = runAndVerify(listOf(exe.absolutePath, "--mode", "singbox", "--config", cfgFile.absolutePath), timeoutFor(EngineId.SINGBOX))
                         if (!ok) throw IllegalStateException(info)
                         finishConnected(engine, port, info, exitDetail(engine, isExit, chainSummary))
                     }
@@ -586,11 +676,12 @@ class MultiEngineManager(private val context: Context) {
                     val links = options.singBoxLinks.ifBlank { options.customShardLinks }
                     val cfgText = SingBoxProfileBuilder.buildConfig(
                         input = links, port = port, defaultProtocol = "anytls",
-                        password = options.password, serverAddress = options.peer, chainUpstream = upstreamUrl
+                        password = options.password, serverAddress = options.peer, chainUpstream = upstreamUrl,
+                        region = options.region
                     )
                     val cfgFile = File(workDir, "anytls-singbox.json").apply { writeText(cfgText) }
                     log(engine, "Launching AnyTLS via sing-box core on 127.0.0.1:$port (chain=${upstreamUrl.ifBlank { "none" }})")
-                    val (ok, info) = runAndVerify(listOf(exe.absolutePath, "--mode", "singbox", "--config", cfgFile.absolutePath), 150_000L)
+                    val (ok, info) = runAndVerify(listOf(exe.absolutePath, "--mode", "singbox", "--config", cfgFile.absolutePath), timeoutFor(EngineId.ANYTLS))
                     if (!ok) throw IllegalStateException(info)
                     finishConnected(engine, port, info, exitDetail(engine, isExit, chainSummary))
                 }
@@ -618,7 +709,7 @@ class MultiEngineManager(private val context: Context) {
                         args.addAll(listOf("-upstream-socks", TorRuntime.upstreamUrl(upstreamUrl, "socks5")))
                     }
                     log(engine, "Launching PNIFOX Core (${options.pnifoxMode}) on 127.0.0.1:$port")
-                    val (ok, info) = runAndVerify(args, 180_000L)
+                    val (ok, info) = runAndVerify(args, timeoutFor(EngineId.PNIFOX_CORE))
                     if (!ok) throw IllegalStateException(info)
                     finishConnected(engine, port, info, exitDetail(engine, isExit, chainSummary))
                 }
@@ -652,7 +743,7 @@ class MultiEngineManager(private val context: Context) {
                     val bridgeCfg = File(workDir, "opera-socks-bridge.json").apply {
                         writeText(SingBoxProfileBuilder.buildHttpToSocksBridgeConfig(httpPort, port))
                     }
-                    val (ok, info) = runAndVerify(listOf(sbExe.absolutePath, "--mode", "singbox", "--config", bridgeCfg.absolutePath), 120_000L)
+                    val (ok, info) = runAndVerify(listOf(sbExe.absolutePath, "--mode", "singbox", "--config", bridgeCfg.absolutePath), timeoutFor(EngineId.OPERA_VPN))
                     if (!ok) throw IllegalStateException(info)
                     finishConnected(engine, port, info, exitDetail(engine, isExit, chainSummary) + " (SOCKS bridge -> Opera HTTP)")
                 }
@@ -927,6 +1018,41 @@ class MultiEngineManager(private val context: Context) {
     private fun chainLabel(options: EngineOptions, exit: EngineId): String {
         val under = resolveUnderlays(exit, options)
         return (under + exit).joinToString(" → ") { it.title }
+    }
+
+    /**
+     * Automatic Aether key management: runs the bundled Aether core with `--register masque` so the
+     * core enrolls a fresh WARP/MASQUE identity and saves it to aether-masque.toml (plus a WG one).
+     * Returns the identity path on success.
+     */
+    suspend fun registerAetherIdentity(): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val exe = nativeExe(EngineId.AETHER.binaryName)
+            val workDir = File(context.filesDir, "engine-work/${EngineId.AETHER.key}").apply { mkdirs() }
+            val masqueCfg = File(workDir, "aether-masque.toml")
+            val wgCfg = File(workDir, "aether-wg.toml")
+            val args = mutableListOf(
+                exe.absolutePath, "--register", "masque", "--config", wgCfg.absolutePath,
+                "--masque-config", masqueCfg.absolutePath,
+                "--scan", "turbo"
+            )
+            if (VpnPrefs.iranBypassEnabled(context)) {
+                val iranList = (IranBypass.cidrs(context) + listOf("domain:ir", "domain:xn--mgba3a4f16a")).joinToString(",")
+                args.addAll(listOf("--route-direct", iranList))
+            }
+            val env = hashMapOf(
+                "HOME" to workDir.absolutePath,
+                "TMPDIR" to workDir.absolutePath,
+                "SSL_CERT_DIR" to "/system/etc/security/cacerts:/apex/com.android.conscrypt/cacerts"
+            )
+            val proc = spawnProcess(EngineId.AETHER, args, workDir, env)
+            val done = withContext(Dispatchers.IO) { proc.waitFor(60, TimeUnit.SECONDS) }
+            if (!done) runCatching { proc.destroyForcibly() }
+            check(masqueCfg.exists() && masqueCfg.length() > 0) {
+                "Registration did not produce an identity file (exit=${runCatching { proc.exitValue() }.getOrDefault(-1)})"
+            }
+            masqueCfg.absolutePath
+        }
     }
 
     suspend fun stopSystemVpn(engine: EngineId): Result<Unit> {

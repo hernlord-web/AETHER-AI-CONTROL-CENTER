@@ -40,9 +40,16 @@ object KeystoreCipher {
 
     fun encrypt(plain: String): String {
         require(plain.isNotEmpty()) { "Refusing to encrypt empty secret" }
-        val iv = ByteArray(12).also { random.nextBytes(it) }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key(), GCMParameterSpec(128, iv))
+        // Android Keystore keys are non-exportable and do not allow caller-provided IVs on many
+        // devices (throws "Caller-provided IV not permitted"). Let the Keystore generate the IV
+        // and read it back from cipher.iv after init.
+        try {
+            cipher.init(Cipher.ENCRYPT_MODE, key())
+        } catch (e: Exception) {
+            throw IllegalStateException("Keystore encryption init failed: ${e.message}", e)
+        }
+        val iv = cipher.iv ?: throw IllegalStateException("Keystore cipher returned no IV")
         val ct = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
         return PREFIX + Base64.encodeToString(iv, Base64.NO_WRAP) + ":" +
             Base64.encodeToString(ct, Base64.NO_WRAP)

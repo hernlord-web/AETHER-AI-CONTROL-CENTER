@@ -136,7 +136,7 @@ object TorRuntime {
         return PtSession(p, transports.associateWith { methods[it]!! })
     }
 
-    fun writeTorrc(workDir: File, port: Int, mode: String, customBridges: String, ptListeners: Map<String, String>, upstreamSocks: String): File {
+    fun writeTorrc(workDir: File, port: Int, mode: String, customBridges: String, ptListeners: Map<String, String>, upstreamSocks: String, exitNodes: String = ""): File {
         val dataDir = File(workDir, "data").apply { mkdirs() }
         File(dataDir, "lock").deleteRecursively()
         val bridges = resolveBridgeSet(mode, customBridges)
@@ -160,6 +160,12 @@ object TorRuntime {
             appendLine("KeepalivePeriod 30")
             appendLine("ClientUseIPv4 1")
             appendLine("ClientUseIPv6 1")
+            // Exit location: ExitNodes {CC} makes Tor only build circuits whose exit is in that country.
+            val en = exitNodes.trim()
+            if (en.isNotEmpty()) {
+                appendLine("ExitNodes $en")
+                appendLine("StrictNodes 0")
+            }
             if (bridges.isEmpty()) {
                 if (upstreamSocks.isNotBlank()) appendLine("Socks5Proxy ${upstreamHostPort(upstreamSocks)}")
             } else {
