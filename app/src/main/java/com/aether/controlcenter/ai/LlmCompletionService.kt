@@ -76,6 +76,7 @@ class LlmCompletionService(
         maxTokensOverride: Int? = null,
         preferDirectUserLanguage: Boolean = true,
         forceLocalGguf: Boolean = false,
+        explicitAttachments: List<StorageAttachment>? = null,
         onToken: suspend (String) -> Unit = {}
     ): String {
         val st = settings.first()
@@ -88,6 +89,22 @@ class LlmCompletionService(
         val query = searchQuery?.takeIf { it.isNotBlank() } ?: cleanPrompt
 
         val sys = StringBuilder(systemPrompt)
+        // Private-storage attachments (SAF-picked files from the device): re-read on every turn so
+        // answers are grounded in the file contents the user gave the LLM.
+        val wantsAttachments = explicitAttachments != null || persona != null || preferDirectUserLanguage
+        if (wantsAttachments) {
+            val attachLimit = if (explicitAttachments != null) 16_000 else 24_000
+            runCatching {
+                if (explicitAttachments != null) PrivateStorageReader.buildContext(context, explicitAttachments, maxChars = attachLimit)
+                else PrivateStorageReader.buildContext(context, maxChars = attachLimit)
+            }.getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?.let { ctx ->
+                    if (sys.isNotEmpty()) sys.append("\n\n")
+                    sys.append(ctx)
+                    sys.append("\nUse the attached file content above as the authoritative source for this conversation.")
+                }
+        }
         if (persona != null) {
             appendPersona(sys, persona, preferDirectUserLanguage)
         } else if (preferDirectUserLanguage) {
@@ -126,7 +143,8 @@ class LlmCompletionService(
             val prof = activeApi ?: db.apiProfileDao().listAll().firstOrNull()
                 ?: throw IllegalStateException("No Free/Custom API profile configured. Add one in AI Studio → API Providers or import a GGUF model.")
             val key = if (prof.apiKeyCipher.isBlank()) "" else KeystoreCipher.decrypt(prof.apiKeyCipher)
-            val msgs = listOf(ChatMessage("system", sys.toString()), ChatMessage("user", cleanPrompt))
+            val sysText = sys.toString().take(64_000)
+            val msgs = listOf(ChatMessage("system", sysText), ChatMessage("user", cleanPrompt))
             val out = remoteClient.complete(
                 profileBase = prof.baseUrl, provider = prof.provider, model = prof.model,
                 apiKeyPlain = key, messages = msgs,
@@ -157,7 +175,7 @@ class LlmCompletionService(
         )
         val sb = StringBuilder()
         localMutex.withLock {
-            aiEngine.generate(cleanPrompt, sys.toString(), cfg).collect { tok ->
+            aiEngine.generate(cleanPrompt, sys.toString().take(24_000), cfg).collect { tok ->
                 sb.append(tok)
                 onToken(tok)
             }

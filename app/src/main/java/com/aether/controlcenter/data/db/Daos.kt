@@ -128,6 +128,17 @@ interface QueueDao {
     @Query("SELECT * FROM queue_tasks WHERE status = 'PROCESSING'")
     suspend fun processingTasks(): List<QueueTaskEntity>
 
+    /** How many LLM-answer tasks are waiting (PENDING or already PROCESSING). */
+    @Query("SELECT COUNT(*) FROM queue_tasks WHERE type = 'AI_PROMPT' AND status IN ('PENDING', 'PROCESSING', 'PAUSED')")
+    suspend fun countPendingLlm(): Int
+
+    /**
+     * LLM answers first: shift every waiting non-LLM task behind any waiting LLM task.
+     * Pushed tasks get priority >= [minDemotedPriority] so repeated calls never keep stacking +100.
+     */
+    @Query("UPDATE queue_tasks SET priority = priority + 100 WHERE status IN ('PENDING', 'PAUSED') AND type != 'AI_PROMPT' AND priority < :minDemotedPriority AND EXISTS (SELECT 1 FROM queue_tasks WHERE type = 'AI_PROMPT' AND status IN ('PENDING', 'PROCESSING', 'PAUSED'))")
+    suspend fun demotePendingNonLlm(minDemotedPriority: Int = 100): Int
+
     @Query("SELECT * FROM queue_tasks WHERE status = :status ORDER BY CASE WHEN :status = 'PENDING' OR :status = 'WAITING_APPROVAL' THEN priority END ASC, createdAt DESC LIMIT :limit")
     suspend fun listByStatus(status: String, limit: Int = 200): List<QueueTaskEntity>
 

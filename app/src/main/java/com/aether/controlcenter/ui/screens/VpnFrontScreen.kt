@@ -181,6 +181,32 @@ fun VpnFrontScreen(vm: VpnFrontViewModel, onNavigate: (String) -> Unit = {}) {
             }
         }
 
+        // ---- 2b. Background reliability: battery optimization exemption ----
+        item {
+            val batteryExempt by vm.batteryExempt.collectAsState()
+            val batteryLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+                vm.refreshBatteryExempt()
+            }
+            LaunchedEffect(Unit) { vm.refreshBatteryExempt() }
+            if (!batteryExempt) {
+                DashboardCard("BACKGROUND KEEP-ALIVE") {
+                    Text(
+                        "Allow battery usage so LLM answers, the queue and the VPN keep working in the background.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    PrimaryButton(
+                        action(BC.vpnFrontStop.copy(id = "btn_battery_allow_home", label = "Allow battery usage", icon = Icons.Default.BatteryFull)) {
+                            val intent = vm.batteryExemptionIntent()
+                            runCatching { if (intent != null) batteryLauncher.launch(intent) else batteryLauncher.launch(vm.openBatteryOptimizationList()) }
+                        },
+                        textOverride = "Allow battery usage",
+                        modifier = Modifier.fillMaxWidth().testTag("vpn_allow_battery")
+                    )
+                }
+            }
+        }
+
         // ---- 3. Silent Proxy-only power (separate from VPN) ----
         item {
             DashboardCard("PROXY MODE") {
@@ -210,24 +236,68 @@ fun VpnFrontScreen(vm: VpnFrontViewModel, onNavigate: (String) -> Unit = {}) {
     }
 }
 
-/** Full-height settings sheet: every protocol, exit location, Iran rule, Aether keys, chaining. */
-@OptIn(ExperimentalMaterial3Api::class)
+/**
+ * Full-screen connection settings.
+ *
+ * Implemented as a Dialog + Surface instead of ModalBottomSheet: a bottom sheet measures its
+ * content with an unbounded max height, which makes the LazyColumn inside throw
+ * "Vertically scrollable component was measured with an infinity maximum height constraints"
+ * and crashed the app the moment the settings button was tapped.
+ */
 @Composable
 private fun VpnSettingsSheet(vm: VpnFrontViewModel, onDismiss: () -> Unit) {
     val context = LocalContext.current
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ModalBottomSheet(
+    androidx.compose.ui.window.Dialog(
         onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        modifier = Modifier.testTag("vpn_settings_sheet")
+        properties = androidx.compose.ui.window.DialogProperties(
+            usePlatformDefaultWidth = false,
+            dismissOnBackPress = true,
+            dismissOnClickOutside = true
+        )
     ) {
-        VpnSettingsContent(vm, context)
+        androidx.compose.foundation.layout.Box(
+            Modifier.fillMaxSize().padding(top = 28.dp, bottom = 12.dp, start = 6.dp, end = 6.dp),
+            contentAlignment = Alignment.BottomCenter
+        ) {
+            Surface(
+                shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 14.dp, bottomEnd = 14.dp),
+                color = MaterialTheme.colorScheme.surface,
+                tonalElevation = 6.dp,
+                shadowElevation = 12.dp,
+                modifier = Modifier.fillMaxWidth().fillMaxHeight(0.92f).testTag("vpn_settings_sheet")
+            ) {
+                Column(Modifier.fillMaxSize()) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("Connection settings", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                        IconButton(
+                            onClick = onDismiss,
+                            modifier = Modifier.testTag("vpn_settings_close")
+                        ) {
+                            Icon(Icons.Default.Close, contentDescription = "Close settings")
+                        }
+                    }
+                    HorizontalDivider()
+                    Box(Modifier.fillMaxWidth().weight(1f)) {
+                        VpnSettingsContent(vm, context)
+                    }
+                }
+            }
+        }
     }
 }
 
 @Composable
 private fun VpnSettingsContent(vm: VpnFrontViewModel, context: Context) {
     val ext = LocalExtendedColors.current
+    val batteryExempt by vm.batteryExempt.collectAsState()
+    val batteryLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        vm.refreshBatteryExempt()
+    }
+    LaunchedEffect(Unit) { vm.refreshBatteryExempt() }
     val options by vm.options.collectAsState()
     val engineStates by vm.engineStates.collectAsState()
     val selectedEngine by vm.selectedEngine.collectAsState()
@@ -240,12 +310,11 @@ private fun VpnSettingsContent(vm: VpnFrontViewModel, context: Context) {
     var selectedTab by remember { mutableStateOf(ENGINE_TABS.indexOf(selectedEngine).coerceAtLeast(0)) }
 
     LazyColumn(
-        modifier = Modifier.fillMaxWidth().heightIn(max = 640.dp).verticalScroll(rememberScrollState()),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 28.dp),
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         item {
-            Text("Connection settings", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
             Text("Pick the protocol, the exit country and its own options. The home power button uses these.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
 
@@ -326,6 +395,39 @@ private fun VpnSettingsContent(vm: VpnFrontViewModel, context: Context) {
                     }, textOverride = "Clear key")
                 }
                 Text("Auto = native core --register provisions a new WARP identity. Manual = the template is written to aether-masque.toml; replace the placeholder lines with your own [access] token / identity JSON and reconnect.",
+                    style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+
+        // ---- Battery optimization (background keep-alive for LLM answers, queue and bots) ----
+        item {
+            DashboardCard("BACKGROUND & BATTERY") {
+                Text(
+                    if (batteryExempt) "Unrestricted background usage: ON — LLM answers, the queue and bot polling keep running with the screen off."
+                    else "Battery optimization is ON — Android may freeze LLM answers, the queue and bots a few minutes after the screen turns off.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (batteryExempt) ext.success else ext.warning
+                )
+                if (!batteryExempt) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        PrimaryButton(
+                            action(BC.vpnFrontStop.copy(id = "btn_battery_allow", label = "Allow battery usage", icon = Icons.Default.BatteryFull)) {
+                                val intent = vm.batteryExemptionIntent()
+                                runCatching { if (intent != null) batteryLauncher.launch(intent) else batteryLauncher.launch(vm.openBatteryOptimizationList()) }
+                            },
+                            textOverride = "Allow battery usage",
+                            modifier = Modifier.weight(1f)
+                        )
+                        SecondaryButton(
+                            action(BC.vpnFrontStop.copy(id = "btn_battery_list", label = "Battery list", icon = Icons.Default.BatteryAlert)) {
+                                runCatching { batteryLauncher.launch(vm.openBatteryOptimizationList()) }
+                            },
+                            textOverride = "Battery list",
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                Text("Turn OFF battery optimization for AETHER AI (Settings → Battery → Unrestricted). On Xiaomi/Samsung/Huawei/Oppo/Vivo also enable Auto-start / Unrestricted background inside the OEM battery menu.",
                     style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }

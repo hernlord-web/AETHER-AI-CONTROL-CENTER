@@ -242,11 +242,16 @@ class StudioViewModel(graph: AppGraph, private val app: Application) : BaseVm(gr
             streamJob?.cancel()
             _output.value = ""
             val ws = webSearch ?: llmSettings.value.webSearchEnabled
-            val r = graph.queueEngine.enqueueAiPrompt(prompt, systemPrompt, personaId, source = "AI_STUDIO", webSearch = ws)
+            val r = graph.queueEngine.enqueueAiPrompt(
+                prompt, systemPrompt, personaId,
+                priority = com.aether.controlcenter.queue.QueueEngine.PRIORITY_LLM_AI,
+                source = "AI_STUDIO", webSearch = ws
+            )
             r.onFailure { reportError("Could not enqueue task", it); return@launch }
             val id = r.getOrThrow()
             _activeTaskId.value = id
             _running.value = true
+            runCatching { com.aether.controlcenter.bot.AutomationForegroundService.startForLlmWork(app.applicationContext) }
             _statusText.value = "Queued (backend=${llmSettings.value.backendMode}${if (ws) ", web-search" else ""})…"
             streamJob = viewModelScope.launch {
                 kotlinx.coroutines.coroutineScope {

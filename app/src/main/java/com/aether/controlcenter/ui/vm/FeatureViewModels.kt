@@ -532,7 +532,7 @@ class KnowledgeViewModel(graph: AppGraph) : BaseVm(graph) {
         viewModelScope.launch {
             _ragRunning.value = true
             _ragAnswer.value = ""
-            val r = graph.queueEngine.enqueueAiPrompt(question, systemPrompt = "Answer using the retrieved knowledge context. Cite sources in brackets when used.", source = "RAG_QA")
+            val r = graph.queueEngine.enqueueAiPrompt(question, systemPrompt = "Answer using the retrieved knowledge context. Cite sources in brackets when used.", priority = com.aether.controlcenter.queue.QueueEngine.PRIORITY_LLM_RAG, source = "RAG_QA")
             r.onFailure { reportError("Could not enqueue RAG task", it); _ragRunning.value = false; return@launch }
             val id = r.getOrThrow()
             kotlinx.coroutines.coroutineScope {

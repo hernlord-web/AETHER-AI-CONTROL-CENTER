@@ -112,6 +112,21 @@ private fun AetherRoot(settingsVm: SettingsAdminViewModel) {
         }
     }
 
+    // Ask once to exempt the app from battery optimization so the queue + LLM answers keep
+    // running with the screen off (Doze would otherwise freeze the process after a few minutes).
+    val activity: ComponentActivity? = androidx.compose.ui.platform.LocalContext.current as? ComponentActivity
+    val batteryAsk = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { }
+    LaunchedEffect(Unit) {
+        val ctx = activity ?: return@LaunchedEffect
+        kotlinx.coroutines.delay(1500)
+        if (com.aether.controlcenter.work.BatteryOptimizationHelper.shouldAskOnce(ctx)) {
+            com.aether.controlcenter.work.BatteryOptimizationHelper.markAsked(ctx)
+            runCatching {
+                batteryAsk.launch(com.aether.controlcenter.work.BatteryOptimizationHelper.directRequestIntent(ctx))
+            }
+        }
+    }
+
     ModalNavigationDrawer(
         drawerState = drawerState,
         drawerContent = {

@@ -44,6 +44,25 @@ class QueueEngine(
 
     val tokenStream = kotlinx.coroutines.flow.MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 256)
 
+    companion object {
+        /** Priority scale: LOWER number = processed FIRST. LLM answers always outrank bot replies. */
+        const val PRIORITY_LLM_CHAT = 1
+        const val PRIORITY_LLM_AI = 2
+        const val PRIORITY_LLM_RAG = 3
+        const val PRIORITY_LLM_MANUAL = 6
+
+        /**
+         * Queue priority rule: when a user-facing LLM task is waiting (pending or processing),
+         * anything else that is still only PENDING gets pushed behind it. Bot replies keep their
+         * relative order (priority is shifted uniformly), so this never leaves a starvation order.
+         */
+        fun boostLlmPriority(task: QueueTaskEntity, hasPendingLlm: Boolean): QueueTaskEntity {
+            if (!hasPendingLlm) return task
+            if (task.type == "AI_PROMPT") return task
+            return task.copy(priority = task.priority + 100)
+        }
+    }
+
     val tasks: Flow<List<QueueTaskEntity>> = db.queueDao().observeAll()
     val counts: Flow<List<StatusCount>> = db.queueDao().observeCounts()
 
@@ -131,7 +150,9 @@ class QueueEngine(
             }.getOrDefault(task.extraJson)
             task.copy(priority = newPri, extraJson = extra)
         } else task
-        val inserted = db.queueDao().insertIgnore(adjusted)
+        val llmWaiting = db.queueDao().countPendingLlm() > 0
+        val prioritized = boostLlmPriority(adjusted, llmWaiting)
+        val inserted = db.queueDao().insertIgnore(prioritized)
         if (inserted != -1L) startLoop()
     }
 
@@ -141,10 +162,23 @@ class QueueEngine(
         personaId: String? = null,
         priority: Int = 2,
         source: String = "AI_STUDIO",
-        webSearch: Boolean = false
+        webSearch: Boolean = false,
+        attachments: List<com.aether.controlcenter.ai.StorageAttachment> = emptyList(),
+        conversation: List<Pair<String, String>> = emptyList()
     ): Result<String> = runCatching {
         require(prompt.isNotBlank()) { "Prompt cannot be empty" }
         zeroTrust.authorize(Permission.RUN_AI, "enqueue AI prompt")
+        val extra = buildJsonObject {
+            if (webSearch) put("webSearch", true)
+            if (attachments.isNotEmpty()) put("attachments", com.aether.controlcenter.ai.PrivateStorageReader.toJson(attachments))
+            if (conversation.isNotEmpty()) {
+                put("conversation", buildJsonArray {
+                    conversation.takeLast(12).forEach { (role, text) ->
+                        add(buildJsonObject { put("role", role); put("text", text.take(1500)) })
+                    }
+                }.toString())
+            }
+        }
         val task = QueueTaskEntity(
             id = UUID.randomUUID().toString(),
             idempotencyKey = "studio:${UUID.randomUUID()}",
@@ -155,11 +189,18 @@ class QueueEngine(
             systemPrompt = systemPrompt,
             priority = priority,
             requireApproval = false,
-            extraJson = if (webSearch) buildJsonObject { put("webSearch", true) }.toString() else "{}"
+            extraJson = extra.toString()
         )
         db.queueDao().insertIgnore(task)
+        // LLM answers jump ahead of any PENDING bot chatter already waiting in the queue.
+        runCatching { db.queueDao().demotePendingNonLlm() }
         startLoop()
         task.id
+    }
+
+    /** Pushes PENDING non-LLM tasks behind LLM tasks (used when an LLM task is enqueued). */
+    suspend fun prioritizeLlmOverPending() {
+        runCatching { db.queueDao().demotePendingNonLlm() }
     }
 
     suspend fun enqueueLinkSummary(url: String, scope: String = "LONG_TERM"): Result<String> = runCatching {
@@ -361,11 +402,28 @@ class QueueEngine(
             if (rag.isNotBlank()) append("\n\n").append(rag)
         }
 
+        val extra = runCatching { appJson.parseToJsonElement(task.extraJson).jsonObject }.getOrNull()
+        // Chat history travels with AI_PROMPT tasks (extraJson.conversation) so the queued answer
+        // keeps the conversation context of the LLM QA screen.
+        val extraConversation = extra?.get("conversation")?.jsonPrimitive?.content?.let { raw ->
+            runCatching {
+                appJson.parseToJsonElement(raw).jsonArray.mapNotNull { el ->
+                    val o = el.jsonObject
+                    val r = o["role"]?.jsonPrimitive?.content ?: return@mapNotNull null
+                    val t = o["text"]?.jsonPrimitive?.content ?: return@mapNotNull null
+                    r to t
+                }
+            }.getOrDefault(emptyList())
+        }.orEmpty()
         val history = if (task.conversationId != null) {
             db.botDao().messagesFor(task.conversationId, 8)
                 .filter { it.role == "USER" || it.role == "ASSISTANT" }
                 .takeLast(6)
                 .joinToString("\n") { (if (it.role == "USER") "User: " else "Assistant: ") + it.text.take(700) }
+        } else if (extraConversation.isNotEmpty()) {
+            extraConversation.takeLast(10).joinToString("\n") { (r, t) ->
+                (if (r == "user") "User: " else "Assistant: ") + t.take(700)
+            }
         } else ""
         val fullPrompt = if (history.isNotBlank() && isOutboundBot) {
             // For bot replies include prior context followed by the latest prompt
@@ -374,9 +432,11 @@ class QueueEngine(
             "Recent conversation:\n$history\n\nUser request:\n${task.prompt}"
         } else task.prompt
 
-        val extra = runCatching { appJson.parseToJsonElement(task.extraJson).jsonObject }.getOrNull()
         val wantSearch = extra?.get("webSearch")?.jsonPrimitive?.booleanOrNull ?: false
         val useDirect = extra?.get("directUserLanguage")?.jsonPrimitive?.booleanOrNull ?: !isOutboundBot
+        val attachments = extra?.get("attachments")?.jsonPrimitive?.content
+            ?.let { com.aether.controlcenter.ai.PrivateStorageReader.fromJson(it) }
+            ?.takeIf { it.isNotEmpty() }
         val svc = llmCompletionProvider?.invoke()
         if (svc != null) {
             return svc.complete(
@@ -385,7 +445,8 @@ class QueueEngine(
                 persona = persona,
                 useWebSearch = wantSearch,
                 maxTokensOverride = if (isOutboundBot) 350 else null,
-                preferDirectUserLanguage = useDirect
+                preferDirectUserLanguage = useDirect,
+                explicitAttachments = attachments
             ) { token ->
                 tokenStream.tryEmit(task.id to token)
             }

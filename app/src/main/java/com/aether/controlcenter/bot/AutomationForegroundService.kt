@@ -19,12 +19,15 @@ class AutomationForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        running = true
         if (intent?.action == ACTION_STOP) {
             stopEverything()
             return START_NOT_STICKY
         }
         val graph = (application as AetherApplication).graph
         startForegroundSafe("Automation active")
+        // Queue/LLM work is ALSO kept alive by this foreground service so an answer finishes
+        // even when the screen is off (and the process is not frozen by Doze).
         graph.queueEngine.startLoop()
         scope.launch {
             graph.botManager.syncRuntimeLoops()
@@ -83,6 +86,7 @@ class AutomationForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        running = false
         statusJob?.cancel()
         scope.cancel()
         super.onDestroy()
@@ -91,13 +95,24 @@ class AutomationForegroundService : Service() {
     companion object {
         const val ACTION_START = "com.aether.controlcenter.automation.START"
         const val ACTION_STOP = "com.aether.controlcenter.automation.STOP"
+        const val EXTRA_LLM = "llm_work"
 
-        fun start(context: android.content.Context) {
-            context.startForegroundService(Intent(context, AutomationForegroundService::class.java).apply { action = ACTION_START })
+        @Volatile private var running: Boolean = false
+        fun isRunning(): Boolean = running
+
+        fun start(context: android.content.Context, llmWork: Boolean = false) {
+            val i = Intent(context, AutomationForegroundService::class.java).apply {
+                action = ACTION_START
+                putExtra(EXTRA_LLM, llmWork)
+            }
+            runCatching { context.startForegroundService(i) }
         }
 
+        /** Keeps the process alive while an LLM answer / queue task is running in the background. */
+        fun startForLlmWork(context: android.content.Context) = start(context, llmWork = true)
+
         fun stop(context: android.content.Context) {
-            context.startService(Intent(context, AutomationForegroundService::class.java).apply { action = ACTION_STOP })
+            runCatching { context.startService(Intent(context, AutomationForegroundService::class.java).apply { action = ACTION_STOP }) }
         }
     }
 }

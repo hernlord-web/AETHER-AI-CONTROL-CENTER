@@ -278,6 +278,6 @@ class QueueViewModel(graph: AppGraph) : BaseVm(graph) {
     fun approve(id: String, editedText: String) = viewModelScope.launch { presentResult(graph.queueEngine.approveTask(id, editedText), "Approved — queued for publication", "Approval failed") }
     fun reject(id: String) = viewModelScope.launch { presentResult(graph.queueEngine.rejectTask(id), "Draft rejected", "Reject failed") }
     fun enqueueTask(prompt: String, priority: Int) = viewModelScope.launch {
-        presentResult(graph.queueEngine.enqueueAiPrompt(prompt, source = "MANUAL_QUEUE").map { it }, "Task enqueued", "Enqueue failed")
+        presentResult(graph.queueEngine.enqueueAiPrompt(prompt, source = "MANUAL_QUEUE", priority = com.aether.controlcenter.queue.QueueEngine.PRIORITY_LLM_MANUAL).map { it }, "Task enqueued", "Enqueue failed")
     }
 }

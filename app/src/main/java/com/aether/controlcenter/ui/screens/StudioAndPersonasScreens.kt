@@ -1,9 +1,14 @@
 package com.aether.controlcenter.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BatteryAlert
+import androidx.compose.material.icons.filled.BatteryFull
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -52,9 +57,29 @@ private fun AiStudioPromptTab(vm: StudioViewModel, onOpenModels: () -> Unit, onO
     var prompt by remember { mutableStateOf("") }
     var systemPrompt by remember { mutableStateOf("") }
     var selectedPersonaId by remember { mutableStateOf<String?>(null) }
+    val localContext = androidx.compose.ui.platform.LocalContext.current
+    var batteryExempt by remember { mutableStateOf(com.aether.controlcenter.work.BatteryOptimizationHelper.isExempt(localContext)) }
+    val batteryLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        batteryExempt = com.aether.controlcenter.work.BatteryOptimizationHelper.isExempt(localContext)
+    }
 
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item { JevDecisionCard() }
+        if (!batteryExempt) {
+            item {
+                DashboardCard(title = "Background LLM & Battery", headerTrailing = { StatusBadge("ASK", MaterialTheme.colorScheme.tertiary) }) {
+                    Text("Allow battery usage so Studio and chat LLM answers keep running when the screen turns off.", style = MaterialTheme.typography.bodySmall)
+                    FlowRowCompact {
+                        PrimaryButton(action(BC.studioRun.copy(id = "btn_studio_allow_battery", label = "Allow battery usage", icon = Icons.Default.BatteryFull)) {
+                            runCatching { batteryLauncher.launch(com.aether.controlcenter.work.BatteryOptimizationHelper.directRequestIntent(localContext)) }
+                        }, textOverride = "Allow battery usage")
+                        SecondaryButton(action(BC.studioOpenModels.copy(id = "btn_studio_battery_list", label = "Battery list", icon = Icons.Default.BatteryAlert)) {
+                            runCatching { batteryLauncher.launch(com.aether.controlcenter.work.BatteryOptimizationHelper.batterySettingsIntent(localContext)) }
+                        }, textOverride = "Battery list")
+                    }
+                }
+            }
+        }
         item {
             DashboardCard(title = "LLM Backend & Web Search") {
                 ChoiceChips(

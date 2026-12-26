@@ -10,7 +10,13 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Send
@@ -52,6 +58,27 @@ fun AiChatScreen(vm: ChatViewModel, studioVm: StudioViewModel, onOpenModels: () 
     var selectedPersonaId by remember { mutableStateOf<String?>(null) }
     var showSessionList by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val storageFiles = remember { mutableStateOf(com.aether.controlcenter.ai.PrivateStorageReader.load(context)) }
+    val storageError = remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            var lastError: String? = null
+            for (uri in uris) {
+                runCatching {
+                    context.contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                com.aether.controlcenter.ai.PrivateStorageReader.readUri(context, uri)
+                    .onSuccess { att ->
+                        storageFiles.value = com.aether.controlcenter.ai.PrivateStorageReader.add(context, att)
+                    }
+                    .onFailure { lastError = it.message?.take(160) ?: "Could not read file" }
+            }
+            storageError.value = lastError ?: "File ready — ask the LLM about it"
+        }
+    }
 
     // Auto-scroll to the latest message / streaming token.
     LaunchedEffect(messages.size, streamingText) {
@@ -119,6 +146,44 @@ fun AiChatScreen(vm: ChatViewModel, studioVm: StudioViewModel, onOpenModels: () 
                     Text("No GGUF model loaded — chat will use the active API profile (or load a model first).", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
                     TextButton(onClick = onOpenModels) { Text("Open Model Library") }
                 }
+                // ---- LLM knowledge: attach files from the device's storage ----
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SecondaryButton(
+                        action(BC.studioOpenModels.copy(id = "btn_chat_pick_file", label = "Add file", icon = Icons.Default.AttachFile)) {
+                            runCatching { filePicker.launch(com.aether.controlcenter.ai.PrivateStorageReader.PICKER_MIME_TYPES) }
+                        },
+                        textOverride = "Add file",
+                        modifier = Modifier.testTag("chat_pick_file")
+                    )
+                    Text(
+                        if (storageFiles.value.isEmpty()) "No files attached"
+                        else "LLM answers from ${storageFiles.value.size} attached file${if (storageFiles.value.size > 1) "s" else ""}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (storageFiles.value.isEmpty()) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                if (storageFiles.value.isNotEmpty()) {
+                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        storageFiles.value.forEach { f ->
+                            FilterChip(
+                                selected = true,
+                                onClick = {
+                                    storageFiles.value = com.aether.controlcenter.ai.PrivateStorageReader.remove(context, f.uri)
+                                },
+                                label = { Text(f.name.take(22), style = MaterialTheme.typography.labelSmall) },
+                                trailingIcon = { Icon(Icons.Default.Close, contentDescription = "Remove file", modifier = Modifier.size(14.dp)) }
+                            )
+                        }
+                    }
+                }
+                storageError.value?.let {
+                    Text(it, style = MaterialTheme.typography.labelSmall, color = if (it.startsWith("File ready")) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
+                }
+                Text(
+                    "Chat questions use the LLM priority lane: answered before bot replies. Background work + LLM stay alive when the screen is off.",
+                    style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
 
@@ -155,7 +220,7 @@ fun AiChatScreen(vm: ChatViewModel, studioVm: StudioViewModel, onOpenModels: () 
                     OutlinedTextField(
                         value = input,
                         onValueChange = { input = it },
-                        placeholder = { Text("Message the LLM…", style = MaterialTheme.typography.bodySmall) },
+                        placeholder = { Text(if (storageFiles.value.isEmpty()) "Message the LLM…" else "Ask about the attached file(s)…", style = MaterialTheme.typography.bodySmall) },
                         modifier = Modifier.weight(1f).testTag(inputTag),
                         maxLines = 5,
                         textStyle = MaterialTheme.typography.bodyMedium
