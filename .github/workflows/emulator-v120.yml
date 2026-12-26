@@ -1,0 +1,82 @@
+name: Emulator Release Smoke & Engine Tests
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  emulator-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout v1.2.0 tag source
+        uses: actions/checkout@v4
+        with:
+          ref: v1.2.0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.0.12077973 cmake;3.22.1'
+
+      - name: Accept licenses
+        run: yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null" || true
+
+      - name: Fetch native cores
+        run: bash scripts/fetch-native-deps.sh
+
+      - name: Pre-clone llama.cpp
+        run: |
+          mkdir -p .deps
+          git clone --depth 1 --branch v1.2.0 https://github.com/ggml-org/llama.cpp.git .deps/llama.cpp
+
+      - name: Prepare keystore
+        run: |
+          base64 -d keystore.b64 > "$RUNNER_TEMP/aether-release.keystore"
+          {
+            echo "storeFile=$RUNNER_TEMP/aether-release.keystore"
+            echo "storePassword=AetherRel2026Vault"
+            echo "keyAlias=aether"
+            echo "keyPassword=AetherRel2026Vault"
+          } > keystore.properties
+
+      - name: Build release and debug APKs
+        env:
+          LLAMA_SRC_DIR: ${{ github.workspace }}/.deps/llama.cpp
+          CMAKE_BUILD_PARALLEL_LEVEL: '4'
+        run: bash ./gradlew :app:assembleRelease :app:assembleDebug :app:assembleDebugAndroidTest --stacktrace --max-workers=4 -Dorg.gradle.jvmargs='-Xmx4096m -Dfile.encoding=UTF-8'
+
+      - name: Run instrumentation tests on Android 14 emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: default
+          arch: x86_64
+          force-avd-creation: false
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: |
+            adb shell appops set com.aether.controlcenter ACTIVATE_VPN allow || true
+            adb shell "settings put global verifier_verify_adb_installs 0"
+            echo "=== Running instrumentation engine + UI tests ==="
+            adb shell am instrument -w -r -e class com.aether.controlcenter.VpnFrontUiSmokeTest,com.aether.controlcenter.VpnEngineRuntimeTest com.aether.controlcenter.test/androidx.test.runner.AndroidJUnitRunner
+            echo "=== Emulator process state after tests ==="
+            adb shell ps -A | grep aether || true
+
+      - name: Upload instrumentation results & APKs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-test-logs
+          path: |
+            app/build/outputs/androidTest-results/
+            app/build/reports/androidTests/
+            app/build/outputs/apk/release/*.apk
