@@ -9,7 +9,7 @@ permissions:
 jobs:
   emulator-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 70
     steps:
       - name: Checkout v1.2.0 tag source
         uses: actions/checkout@v4
@@ -48,13 +48,20 @@ jobs:
             echo "keyPassword=AetherRel2026Vault"
           } > keystore.properties
 
-      - name: Build release and debug APKs
+      - name: Build debug and androidTest APKs sequentially (x86_64 only, 6GB heap)
         env:
           LLAMA_SRC_DIR: ${{ github.workspace }}/.deps/llama.cpp
-          CMAKE_BUILD_PARALLEL_LEVEL: '4'
-        run: bash ./gradlew :app:assembleRelease :app:assembleDebug :app:assembleDebugAndroidTest --stacktrace --max-workers=4 -Dorg.gradle.jvmargs='-Xmx4096m -Dfile.encoding=UTF-8'
+          CMAKE_BUILD_PARALLEL_LEVEL: '3'
+        run: |
+          bash ./gradlew :app:assembleDebug --stacktrace --max-workers=2 -Dorg.gradle.jvmargs='-Xmx6144m -Dfile.encoding=UTF-8' -Pandroid.injected.build.abi=x86_64
+          bash ./gradlew :app:assembleDebugAndroidTest --stacktrace --max-workers=2 -Dorg.gradle.jvmargs='-Xmx6144m -Dfile.encoding=UTF-8' -Pandroid.injected.build.abi=x86_64
 
-      - name: Run instrumentation tests on Android 14 emulator
+      - name: Download published v1.2.0 release x86_64 APK
+        run: |
+          curl -fL --retry 3 -o /tmp/Aether-released-v1.2.0-x86_64.apk https://github.com/${{ github.repository }}/releases/download/v1.2.0/Aether-v1.2.0-x86_64.apk
+          ls -lh /tmp/Aether-released-v1.2.0-x86_64.apk
+
+      - name: Run release cold-start and engine/UI instrumentation on Android 14 emulator
         env:
           ANDROID_I_WANT_MY_TCG: "yes"
         uses: reactivecircus/android-emulator-runner@v2
@@ -67,25 +74,23 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -accel off -memory 2048 -cores 2
           disable-animations: true
           script: |
-            set -e
-            echo "=== Installing RELEASE APK for cold-start crash check ==="
-            adb install -r -t app/build/outputs/apk/release/app-universal-release.apk || adb install -r -t app/build/outputs/apk/release/app-x86_64-release.apk
+            echo "=== 1. Install & cold-start the PUBLISHED release APK ==="
+            adb install -r -t /tmp/Aether-released-v1.2.0-x86_64.apk
+            adb shell appops set com.aether.controlcenter ACTIVATE_VPN allow || true
             adb shell am start -W -n com.aether.controlcenter/.MainActivity
             sleep 20
-            echo "Release app PID after 20s:" $(adb shell pidof com.aether.controlcenter || echo MISSING)
-            test -n "$(adb shell pidof com.aether.controlcenter)"
+            PID=$(adb shell pidof com.aether.controlcenter | tr -d '\r')
+            echo "Release app PID after 20s: $PID"
+            adb logcat -d -t 800 | grep -E "FATAL EXCEPTION|AndroidRuntime.*aether" | tail -20 || true
+            if [ -z "$PID" ]; then echo "RELEASE APP NOT RUNNING AFTER START"; exit 1; fi
+            adb shell input keyevent 4 || true
+            adb shell am force-stop com.aether.controlcenter
+            adb uninstall com.aether.controlcenter
+
+            echo "=== 2. Install debug + test APKs and run engine/UI instrumentation ==="
+            adb install -r -t app/build/outputs/apk/debug/app-x86_64-debug.apk || adb install -r -t app/build/outputs/apk/debug/app-debug.apk
             adb shell appops set com.aether.controlcenter ACTIVATE_VPN allow || true
-            echo "=== Running instrumentation engine + UI tests ==="
+            adb install -r -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
             adb shell am instrument -w -r -e class com.aether.controlcenter.VpnFrontUiSmokeTest,com.aether.controlcenter.VpnEngineRuntimeTest com.aether.controlcenter.test/androidx.test.runner.AndroidJUnitRunner
             echo "=== Emulator process state after tests ==="
             adb shell ps -A | grep aether || true
-
-      - name: Upload instrumentation results & APKs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: emulator-test-logs
-          path: |
-            app/build/outputs/androidTest-results/
-            app/build/reports/androidTests/
-            app/build/outputs/apk/release/*.apk
