@@ -55,17 +55,26 @@ jobs:
         run: bash ./gradlew :app:assembleRelease :app:assembleDebug :app:assembleDebugAndroidTest --stacktrace --max-workers=4 -Dorg.gradle.jvmargs='-Xmx4096m -Dfile.encoding=UTF-8'
 
       - name: Run instrumentation tests on Android 14 emulator
+        env:
+          ANDROID_I_WANT_MY_TCG: "yes"
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
           target: default
           arch: x86_64
           force-avd-creation: false
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-linux-hw-accel: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -accel off -memory 2048 -cores 2
           disable-animations: true
           script: |
+            set -e
+            echo "=== Installing RELEASE APK for cold-start crash check ==="
+            adb install -r -t app/build/outputs/apk/release/app-universal-release.apk || adb install -r -t app/build/outputs/apk/release/app-x86_64-release.apk
+            adb shell am start -W -n com.aether.controlcenter/.MainActivity
+            sleep 20
+            echo "Release app PID after 20s:" $(adb shell pidof com.aether.controlcenter || echo MISSING)
+            test -n "$(adb shell pidof com.aether.controlcenter)"
             adb shell appops set com.aether.controlcenter ACTIVATE_VPN allow || true
-            adb shell "settings put global verifier_verify_adb_installs 0"
             echo "=== Running instrumentation engine + UI tests ==="
             adb shell am instrument -w -r -e class com.aether.controlcenter.VpnFrontUiSmokeTest,com.aether.controlcenter.VpnEngineRuntimeTest com.aether.controlcenter.test/androidx.test.runner.AndroidJUnitRunner
             echo "=== Emulator process state after tests ==="
