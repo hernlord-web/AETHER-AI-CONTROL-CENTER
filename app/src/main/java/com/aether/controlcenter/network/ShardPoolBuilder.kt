@@ -282,7 +282,7 @@ object ShardPoolBuilder {
         return stream
     }
 
-    fun buildClientConfig(outbounds: List<ShardCandidate>, socksPort: Int): String {
+    fun buildClientConfig(outbounds: List<ShardCandidate>, socksPort: Int, upstreamSocksPort: Int? = null): String {
         val inbounds = JSONArray().put(
             JSONObject().put("tag", "socks-in").put("listen", "127.0.0.1").put("port", socksPort)
                 .put("protocol", "socks").put("settings", JSONObject().put("auth", "noauth").put("udp", true))
@@ -291,8 +291,20 @@ object ShardPoolBuilder {
         val obsArr = JSONArray()
         val outArr = JSONArray()
         outbounds.forEach { c ->
-            outArr.put(JSONObject(c.outboundJson))
+            val obj = JSONObject(c.outboundJson)
+            if (upstreamSocksPort != null) {
+                obj.put("proxySettings", JSONObject().put("tag", "chain-upstream"))
+            }
+            outArr.put(obj)
             obsArr.put(c.tag)
+        }
+        if (upstreamSocksPort != null) {
+            outArr.put(
+                JSONObject().put("tag", "chain-upstream").put("protocol", "socks")
+                    .put("settings", JSONObject().put("servers", JSONArray().put(
+                        JSONObject().put("address", "127.0.0.1").put("port", upstreamSocksPort)
+                    )))
+            )
         }
         val routing = JSONObject()
             .put("domainStrategy", "IPIfNonMatch")

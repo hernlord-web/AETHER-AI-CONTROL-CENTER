@@ -9,14 +9,15 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
+import com.aether.controlcenter.AetherApplication
 import com.aether.controlcenter.MainActivity
-import com.aether.controlcenter.data.db.AetherDatabase
 import com.aether.controlcenter.data.db.NetworkEventEntity
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class VpnUiState(
     val connected: Boolean = false,
@@ -35,11 +36,18 @@ class AetherVpnService : VpnService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var statsJob: Job? = null
     private var connectJob: Job? = null
+    private val cleaned = AtomicBoolean(false)
+
+    override fun onCreate() {
+        super.onCreate()
+        instanceAlive = true
+        cleaned.set(false)
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_DISCONNECT -> {
-                cleanup()
+                cleanup(stopEngines = true)
                 return START_NOT_STICKY
             }
             ACTION_CONNECT -> {
@@ -48,13 +56,23 @@ class AetherVpnService : VpnService() {
                 val dns1 = intent.getStringExtra(EXTRA_DNS1) ?: "1.1.1.1"
                 val dns2 = intent.getStringExtra(EXTRA_DNS2) ?: "1.0.0.1"
                 val socksPort = intent.getIntExtra(EXTRA_SOCKS_PORT, 10808)
-                if (connectJob?.isActive == true || tunFd != null) return START_STICKY
+                if (tunFd != null) {
+                    if (_state.value.connected && _state.value.serverName == serverName && socksPort == activeSocksPort) {
+                        return START_STICKY
+                    }
+                    cleanup(stopEngines = false)
+                    cleaned.set(false)
+                }
+                cleaned.set(false)
+                connectJob?.cancel()
                 connectJob = serviceScope.launch {
                     runCatching { establishTunnel(serverName, serverIpv4, dns1, dns2, socksPort) }
                         .onFailure { e ->
-                            _state.value = VpnUiState(error = e.message ?: "VPN failed")
-                            recordEvent("CONNECT", serverName, false, e.message ?: "error")
-                            cleanup(stopProcess = false)
+                            if (e !is CancellationException) {
+                                _state.value = VpnUiState(error = e.message ?: "VPN failed")
+                                recordEvent("CONNECT", serverName, false, e.message ?: "error")
+                                cleanup(stopEngines = true)
+                            }
                         }
                 }
                 return START_STICKY
@@ -63,12 +81,14 @@ class AetherVpnService : VpnService() {
         return START_NOT_STICKY
     }
 
+    private var activeSocksPort: Int = 0
+
     private suspend fun establishTunnel(serverName: String, serverIpv4: String, dns1: String, dns2: String, socksPort: Int) {
         _state.value = VpnUiState(connecting = true, serverName = serverName)
         startAsForeground("Connecting to $serverName…")
 
         val builder = Builder()
-            .setSession("AETHER VPN")
+            .setSession("AETHER VPN ($serverName)")
             .setMtu(1500)
             .addAddress("198.18.0.1", 32)
             .addDnsServer(dns1)
@@ -76,14 +96,17 @@ class AetherVpnService : VpnService() {
         val routes = VpnRouteMath.vpnRoutesExcluding(serverIpv4)
         for ((cidr, prefix) in routes) builder.addRoute(cidr, prefix)
         try {
-            builder.addDisallowedApplication(packageName) // Prevent app UI/control sockets from routing into its own tunnel loop
+            builder.addDisallowedApplication(packageName)
         } catch (_: Exception) {}
-        // Note: disallowing own package would exclude OkHttp through local SOCKS? App talks to 127.0.0.1 (loopback, never enters TUN)
-        // and Xray runs under same UID; disallowing own package is safe AND eliminates child-process TUN loop entirely.
         builder.setBlocking(false)
 
         val pfd = builder.establish() ?: throw IllegalStateException("VPN interface could not be established (permission revoked or system limit)")
+        if (!currentCoroutineContext().isActive || cleaned.get()) {
+            runCatching { pfd.close() }
+            return
+        }
         tunFd = pfd
+        activeSocksPort = socksPort
 
         val workDir = File(filesDir, "xray-work").apply { mkdirs() }
         val cfg = File(workDir, "hev.yml")
@@ -113,18 +136,22 @@ class AetherVpnService : VpnService() {
             throw IllegalStateException("hev-socks5-tunnel native start failed")
         }
         delay(700)
+        if (!currentCoroutineContext().isActive || cleaned.get()) {
+            runCatching { HevJniBridge.TProxyStopService() }
+            return
+        }
         if (!HevJniBridge.TProxyIsRunning()) throw IllegalStateException("Tunnel thread exited during startup")
 
         _state.value = VpnUiState(connected = true, connecting = false, serverName = serverName, startedAt = System.currentTimeMillis())
         startAsForeground("Protected • $serverName")
-        recordEvent("CONNECT", serverName, true, "routes=${routes.size}")
+        recordEvent("CONNECT", serverName, true, "routes=${routes.size} socks=$socksPort")
 
         var lastUp = 0L
         var lastDown = 0L
         var lastTs = System.currentTimeMillis()
         statsJob?.cancel()
         statsJob = serviceScope.launch {
-            while (isActive) {
+            while (isActive && _state.value.connected) {
                 delay(2000)
                 val arr = runCatching { HevJniBridge.TProxyGetStats() }.getOrNull() ?: continue
                 if (arr.size >= 4) {
@@ -140,33 +167,55 @@ class AetherVpnService : VpnService() {
         }
     }
 
-    private fun cleanup(stopProcess: Boolean = true) {
+    private fun cleanup(stopEngines: Boolean) {
+        if (!cleaned.compareAndSet(false, true)) return
+        val prev = _state.value
         statsJob?.cancel()
+        statsJob = null
+        val activeConnect = connectJob
+        connectJob = null
+        if (activeConnect != null && activeConnect.isActive) activeConnect.cancel()
+
         runCatching { if (HevJniBridge.TProxyIsRunning()) HevJniBridge.TProxyStopService() }
         runCatching { tunFd?.close() }
         tunFd = null
+        activeSocksPort = 0
         _state.value = VpnUiState()
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        if (stopProcess) {
-            serviceScope.launch {
-                (application as? com.aether.controlcenter.AetherApplication)?.let {
-                    it.graph.xrayProcess.stop()
-                }
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+
+        val graph = (application as? AetherApplication)?.graph
+        if (stopEngines) {
+            runCatching { (graph?.multiEngine ?: MultiEngineManager.getInstance(this)).emergencyStopAllSync() }
+        }
+        val scopeForCleanup = graph?.appScope ?: CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        scopeForCleanup.launch {
+            graph?.let { g ->
+                runCatching { g.networkManager.setManualAppProxyHostPort(null) }
+                runCatching { g.xrayProcess.stop() }
             }
         }
-        stopSelf()
+        runCatching { stopSelf() }
+        if (prev.connected || prev.connecting) {
+            serviceScope.launch { recordEvent("DISCONNECT", prev.serverName, true, if (stopEngines) "Stopped TUN + all engines" else "Reconfiguring TUN") }
+        }
     }
 
     override fun onRevoke() {
-        serviceScope.launch { recordEvent("SYSTEM_REVOKE", _state.value.serverName, false, "System VPN revoked") }
-        cleanup()
+        _state.value = VpnUiState()
+        cleanup(stopEngines = true)
         super.onRevoke()
     }
 
     override fun onDestroy() {
-        cleanup(stopProcess = false)
+        cleanup(stopEngines = true)
         serviceScope.cancel()
+        instanceAlive = false
         super.onDestroy()
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        cleanup(stopEngines = true)
+        super.onTaskRemoved(rootIntent)
     }
 
     private fun startAsForeground(text: String) {
@@ -196,7 +245,7 @@ class AetherVpnService : VpnService() {
 
     private suspend fun recordEvent(action: String, server: String, ok: Boolean, detail: String) {
         runCatching {
-            val app = application as? com.aether.controlcenter.AetherApplication ?: return
+            val app = application as? AetherApplication ?: return
             app.graph.db.networkDao().insertNetworkEvent(
                 NetworkEventEntity(UUID.randomUUID().toString(), "aether_vpn", action, "SYSTEM_VPN", detail.take(200) + " • $server".take(100), ok)
             )
@@ -211,6 +260,9 @@ class AetherVpnService : VpnService() {
         const val EXTRA_DNS1 = "dns1"
         const val EXTRA_DNS2 = "dns2"
         const val EXTRA_SOCKS_PORT = "socks_port"
+
+        @Volatile var instanceAlive: Boolean = false
+            private set
 
         private val _state = MutableStateFlow(VpnUiState())
         val state: StateFlow<VpnUiState> = _state
@@ -228,7 +280,11 @@ class AetherVpnService : VpnService() {
         }
 
         fun stopService(context: Context) {
-            context.startService(Intent(context, AetherVpnService::class.java).apply { action = ACTION_DISCONNECT })
+            // Update UI state immediately so observers never see a stale connected=true flag.
+            _state.value = VpnUiState()
+            // context.stopService works even when the app is backgrounded (startService would throw on Android 8+).
+            runCatching { MultiEngineManager.getInstance(context).emergencyStopAllSync() }
+            runCatching { context.stopService(Intent(context, AetherVpnService::class.java)) }
         }
     }
 }

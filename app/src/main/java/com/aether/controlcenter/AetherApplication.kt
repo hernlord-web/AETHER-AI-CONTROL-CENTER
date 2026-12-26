@@ -38,7 +38,7 @@ class AppGraph(private val app: Application) {
     val knowledgeEngine: KnowledgeEngine by lazy { KnowledgeEngine(app, db) }
     val linkIntelligence: LinkIntelligence by lazy { LinkIntelligence(knowledgeEngine) }
     val xrayProcess: XrayProcessManager by lazy { XrayProcessManager(app) }
-    val multiEngine: com.aether.controlcenter.network.MultiEngineManager by lazy { com.aether.controlcenter.network.MultiEngineManager(app) }
+    val multiEngine: com.aether.controlcenter.network.MultiEngineManager by lazy { com.aether.controlcenter.network.MultiEngineManager.getInstance(app) }
     val networkManager: NetworkManagerService by lazy { NetworkManagerService(app, db, zeroTrust, notificationCenter, xrayProcess, multiEngine) }
     val proxyEngine: com.aether.controlcenter.network.ProxyEngine by lazy { com.aether.controlcenter.network.ProxyEngine(app, multiEngine, xrayProcess) }
     val ipIntel: com.aether.controlcenter.network.IpIntelEngine by lazy { com.aether.controlcenter.network.IpIntelEngine { proxyEngine.effectiveProxy() } }

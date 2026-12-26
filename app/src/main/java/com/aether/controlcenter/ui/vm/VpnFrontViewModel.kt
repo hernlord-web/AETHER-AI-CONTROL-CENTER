@@ -54,11 +54,9 @@ class VpnFrontViewModel(private val graphRef: AppGraph) : BaseVm(graphRef) {
     }
 
     fun stopAllAndVpn() {
-        if (_busyEngine.value != null) return
         viewModelScope.launch {
             _busyEngine.value = "stop_all"
             runCatching {
-                AetherVpnService.stopService(graphRef.publicContext)
                 graphRef.multiEngine.stopAll()
                 graphRef.networkManager.setManualAppProxyHostPort(null)
             }
@@ -82,15 +80,22 @@ class VpnFrontViewModel(private val graphRef: AppGraph) : BaseVm(graphRef) {
     fun checkIp(force: Boolean = true) {
         viewModelScope.launch {
             _ipChecking.value = true
-            val running = engineStates.value.values.firstOrNull { it.running }
+            val exitPair = graph.multiEngine.activeSocksProxy()
             val routeLabel = when {
-                vpnState.value.connected -> "System VPN (TUN)"
+                exitPair != null -> "${EngineId.fromKey(exitPair.second.id)?.title ?: exitPair.second.id} Exit${if (vpnState.value.connected) " • System VPN" else " • SOCKS"}"
+                vpnState.value.connected -> "System VPN (Xray)"
                 proxyState.value.mode == ProxySourceMode.INSIDE.name && proxyState.value.verified == true -> "Inside Proxy"
-                running != null -> "${running.let { EngineId.fromKey(it.id)?.title ?: it.id }} SOCKS"
                 else -> "Direct"
             }
-            graph.ipIntel.check(force = force, routeLabel = routeLabel)
-                .onFailure { show("IP check: ${it.message?.take(100)}") }
+            val result = if (exitPair != null) {
+                graph.ipIntel.checkWithProxy(exitPair.first, force = force, routeLabel = routeLabel, explicitProxy = true)
+            } else if (vpnState.value.connected && graph.xrayProcess.currentStatus().running) {
+                val xp = java.net.Proxy(java.net.Proxy.Type.SOCKS, java.net.InetSocketAddress("127.0.0.1", graph.xrayProcess.currentStatus().socksPort))
+                graph.ipIntel.checkWithProxy(xp, force = force, routeLabel = routeLabel, explicitProxy = true)
+            } else {
+                graph.ipIntel.check(force = force, routeLabel = routeLabel)
+            }
+            result.onFailure { show("IP check: ${it.message?.take(100)}") }
             _ipChecking.value = false
         }
     }
@@ -105,7 +110,7 @@ class VpnFrontViewModel(private val graphRef: AppGraph) : BaseVm(graphRef) {
                 graph.networkManager.setManualAppProxyHostPort("127.0.0.1:${st.socksPort}")
                 show("${engine.title} SOCKS5 verified on 127.0.0.1:${st.socksPort}")
                 checkIp(force = true)
-            }.onFailure { show("${engine.title} failed: ${it.message?.take(140)}") }
+            }.onFailure { if (it.message != "Stopped by user") show("${engine.title} failed: ${it.message?.take(140)}") }
             _busyEngine.value = null
         }
     }
@@ -135,17 +140,18 @@ class VpnFrontViewModel(private val graphRef: AppGraph) : BaseVm(graphRef) {
                 graph.networkManager.setManualAppProxyHostPort("127.0.0.1:${st.socksPort}")
                 show("${engine.title} System VPN active • exit ${st.exitIp} (${st.exitCountry})")
                 checkIp(force = true)
-            }.onFailure { show("${engine.title} VPN failed: ${it.message?.take(140)}") }
+            }.onFailure { if (it.message != "Stopped by user") show("${engine.title} VPN failed: ${it.message?.take(140)}") }
             _busyEngine.value = null
         }
     }
 
     fun stopEngine(engine: EngineId) {
         viewModelScope.launch {
-            _busyEngine.value = engine.key
-            graph.multiEngine.stopSystemVpn(engine)
+            _busyEngine.value = "stop_all"
+            graph.multiEngine.stopAll()
             graph.networkManager.setManualAppProxyHostPort(null)
-            show("${engine.title} and VPN stopped")
+            show("VPN, chain and all engines stopped")
+            checkIp(force = true)
             _busyEngine.value = null
         }
     }

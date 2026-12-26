@@ -291,7 +291,7 @@ class ProxyEngine(
         }
         scope.launch {
             combine(multiEngine.states, AetherVpnService.state) { states, vpn ->
-                states.values.firstOrNull { it.running } to vpn.connected
+                (states.values.firstOrNull { it.running && it.isPrimaryExit } ?: states.values.firstOrNull { it.running }) to vpn.connected
             }.collect { (eng, vpnConn) ->
                 val port = eng?.socksPort ?: if (xrayProcess.currentStatus().running) xrayProcess.currentStatus().socksPort else 0
                 _state.value = _state.value.copy(activeSocksPort = port, vpnTunConnected = vpnConn)
@@ -307,6 +307,10 @@ class ProxyEngine(
         }
     }
 
+    private fun runningPrimaryEngine(): com.aether.controlcenter.network.EngineUiState? =
+        multiEngine.states.value.values.firstOrNull { it.running && it.isPrimaryExit }
+            ?: multiEngine.states.value.values.firstOrNull { it.running }
+
     private fun updateDerivedState() {
         val st = _state.value
         val parsed = runCatching { InsideProxyParser.parse(st.insideInput) }.getOrNull()
@@ -318,7 +322,7 @@ class ProxyEngine(
                 sourceName = if (parsed != null) "Inside ${parsed.kind} ${parsed.label}" else "Inside Proxy (not configured)"
             }
             ProxySourceMode.ENGINE.name -> {
-                val running = multiEngine.states.value.values.firstOrNull { it.running }
+                val running = runningPrimaryEngine()
                 port = running?.socksPort ?: if (xrayProcess.currentStatus().running) xrayProcess.currentStatus().socksPort else 0
                 sourceName = running?.let { "${EngineId.fromKey(it.id)?.title ?: it.id} SOCKS5 :${it.socksPort}" }
                     ?: if (port > 0) "Xray SOCKS5 :$port" else "No VPN engine running"
@@ -340,7 +344,7 @@ class ProxyEngine(
             ProxySourceMode.OFF.name -> null
             ProxySourceMode.INSIDE.name -> runCatching { InsideProxyParser.parse(st.insideInput).toJavaProxy() }.getOrNull()
             else -> {
-                val running = multiEngine.states.value.values.firstOrNull { it.running }
+                val running = runningPrimaryEngine()
                 val port = running?.socksPort ?: if (xrayProcess.currentStatus().running) xrayProcess.currentStatus().socksPort else 0
                 if (port > 0) Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port)) else null
             }
@@ -462,7 +466,7 @@ class ProxyEngine(
 
     private suspend fun applyWebViewProxyIfNeeded() {
         val wantWebView = _state.value.appTotalProxy || (_state.value.mode == ProxySourceMode.INSIDE.name && currentUpstreamJavaProxy() != null)
-        val port = if (wantWebView) runCatching { bridge.ensureStarted() }.getOrDefault(0) else 0
+        val port = if (wantWebView && currentUpstreamJavaProxy() != null) runCatching { bridge.ensureStarted() }.getOrDefault(0) else 0
         // Never initialize WebView provider at startup just to clear an override that was never set.
         if (port == 0 && !webViewOverrideActive) {
             _state.value = _state.value.copy(webviewProxyApplied = false)

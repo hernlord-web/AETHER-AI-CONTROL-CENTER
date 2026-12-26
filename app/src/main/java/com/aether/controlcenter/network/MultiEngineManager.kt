@@ -26,21 +26,54 @@ enum class EngineId(val key: String, val title: String, val defaultSocksPort: In
     AETHER("aether_engine_core", "Aether", 18311, "libaether_core.so"),
     PSIPHON("psiphon", "Psiphon", 18312, "libpsiphon_core.so"),
     SHARD("shard", "SHARD", 18313, "libxray.so"),
-    LANTERN("lantern", "Lantern", 18314, "liblantern_core.so");
+    LANTERN("lantern", "Lantern", 18314, "liblantern_core.so"),
+    TOR("tor", "Tor", 18315, "libtor.so"),
+    SINGBOX("singbox", "sing-box", 18316, "libpnisingbox.so"),
+    ANYTLS("anytls", "AnyTLS", 18317, "libpnisingbox.so"),
+    PNIFOX_CORE("pnifox_core", "PNIFOX Core", 18318, "libpnifoxcore.so"),
+    OPERA_VPN("opera_vpn", "Opera VPN", 18319, "liboperaproxy.so");
 
     companion object {
-        fun fromKey(k: String): EngineId? = entries.firstOrNull { it.key == k || it.name.equals(k, true) }
+        fun fromKey(k: String): EngineId? {
+            val n = k.trim().lowercase().replace('-', '_').replace(' ', '_')
+            return entries.firstOrNull {
+                it.key.equals(n, true) || it.name.equals(n, true) || it.binaryName.removeSuffix(".so").removePrefix("lib") == n
+            } ?: when (n) {
+                "singbox_lantern", "sagernet", "pnisingbox" -> SINGBOX
+                "pnifoxcore", "pnifox" -> PNIFOX_CORE
+                "opera" -> OPERA_VPN
+                "aether", "core" -> AETHER
+                else -> null
+            }
+        }
+
+        val ALL_BINARY_NAMES = setOf(
+            "libaether_core.so", "libpsiphon_core.so", "libxray.so", "liblantern_core.so",
+            "libtor.so", "liblyrebird.so", "libpnisingbox.so", "libpnifoxcore.so", "liboperaproxy.so"
+        )
     }
 }
 
 data class EngineOptions(
     val transport: String = "masque",       // Aether: masque, masque_h2, wg, gool, gool_classic, mim
-    val peer: String = "",                   // Aether: optional host:port
-    val chainUpstream: String = "",          // Aether: optional socks5://host:port upstream chain
-    val region: String = "",                 // Psiphon: 2-letter egress region (US, DE, NL, ...)
+    val peer: String = "",                   // Aether: optional host:port; AnyTLS: optional host:port
+    val chainUpstream: String = "",          // explicit upstream proxy URL (socks5://host:port or http://host:port)
+    val region: String = "",                 // exit region: Psiphon ISO-2, Opera (EU/AM/AS/US/SG/SE), PNIFOX foreign-ip ISO-2
     val psiphonShape: String = "auto",       // Psiphon: auto, cdn, direct
     val customShardLinks: String = "",       // SHARD: pasted links override pool
-    val refreshShardRemote: Boolean = true   // SHARD: fetch latest MSN-GUARD pool from GitHub
+    val refreshShardRemote: Boolean = true,  // SHARD: fetch latest MSN-GUARD pool from GitHub
+    // Chain underlays: engine keys started BEFORE this engine; this engine is the exit (its egress IP is shown).
+    val chainUnderlays: List<String> = emptyList(),
+    // Tor: direct, obfs4, meek, snowflake, custom
+    val torMode: String = "obfs4",
+    val torCustomBridges: String = "",
+    // sing-box / AnyTLS profile: share links or sing-box JSON
+    val singBoxLinks: String = "",
+    val singBoxProtocol: String = "auto",    // auto, outline, hysteria2, tuic, anytls, vless, trojan, vmess, shadowsocks, ssh, wireguard
+    val outlineTransport: String = "split:3|tlsfrag:5",
+    val password: String = "",
+    // PNIFOX Core mode: native_masque, mim, foreign_ip
+    val pnifoxMode: String = "native_masque"
 )
 
 data class EngineUiState(
@@ -53,51 +86,91 @@ data class EngineUiState(
     val exitCountry: String = "",
     val error: String? = null,
     val startedAt: Long = 0L,
-    val logs: List<String> = emptyList()
+    val logs: List<String> = emptyList(),
+    val isPrimaryExit: Boolean = false,
+    val chainSummary: String = ""
 )
 
 /**
- * Runs the four real native cores bundled in jniLibs:
- *  - Aether (CluvexStudio/aether WARP MASQUE/WireGuard/Gool/MIM)
- *  - Psiphon (psiphon-tunnel-core console client, MSN-GUARD config & server entries)
- *  - SHARD (Xray core pool with fm / cs / fp finalmask & cipher suite parameters)
- *  - Lantern (getlantern/radiance Go core with local SOCKS/HTTP inbound)
+ * Supervises all bundled native VPN/proxy cores (existing 4 + pni-vpn and MSN-GUARD cores):
+ *  - Aether, Psiphon, SHARD (Xray pool), Lantern (original four)
+ *  - Tor + Lyrebird bridges (MSN-GUARD / pni-vpn), sing-box Multi-Protocol & Outline (pni-vpn),
+ *    AnyTLS (MSN-GUARD / pni-vpn sing-box), PNIFOX Core Go MASQUE/MiM/Foreign-IP (pni-vpn), Opera VPN (pni-vpn).
+ *
+ * Mixing model: `chainUnderlays` are started in order (closest to ISP first). Each subsequent hop dials
+ * its server THROUGH the previous hop's local SOCKS5 port (Psiphon UpstreamProxyURL, Aether --upstream,
+ * Tor Socks5Proxy / TOR_PT_PROXY, Xray proxySettings, sing-box detour, PNIFOX upstream-socks, Opera -proxy).
+ * App traffic and TUN attach to the LAST hop (the exit engine).
  */
 class MultiEngineManager(private val context: Context) {
     companion object {
-        private const val PSIPHON_URL = "https://s3.amazonaws.com//psiphon/web/mjr4-p23r-puwl/server_list_compressed"
-        private val PSIPHON_LIST_URL_B64 = "aHR0cHM6Ly9zMy5hbWF6b25hd3MuY29tLy9wc2lwaG9uL3dlYi9tanI0LXAyM3ItcHV3bC9zZXJ2ZXJfbGlzdF9jb21wcmVzc2Vk"
+        private const val PSIPHON_URL_B64 = "aHR0cHM6Ly9zMy5hbWF6b25hd3MuY29tLy9wc2lwaG9uL3dlYi9tanI0LXAyM3ItcHV3bC9zZXJ2ZXJfbGlzdF9jb21wcmVzc2Vk"
         private const val PSIPHON_SIGN_PUBKEY = "MIICIDANBgkqhkiG9w0BAQEFAAOCAg0AMIICCAKCAgEAt7Ls+/39r+T6zNW7GiVpJfzq/xvL9SBH5rIFnk0RXYEYavax3WS6HOD35eTAqn8AniOwiH+DOkvgSKF2caqk/y1dfq47Pdymtwzp9ikpB1C5OfAysXzBiwVJlCdajBKvBZDerV1cMvRzCKvKwRmvDmHgphQQ7WfXIGbRbmmk6opMBh3roE42KcotLFtqp0RRwLtcBRNtCdsrVsjiI1Lqz/lH+T61sGjSjQ3CHMuZYSQJZo/KrvzgQXpkaCTdbObxHqb6/+i1qaVOfEsvjoiyzTxJADvSytVtcTjijhPEV6XskJVHE1Zgl+7rATr/pDQkw6DPCNBS1+Y6fy7GstZALQXwEDN/qhQI9kWkHijT8ns+i1vGg00Mk/6J75arLhqcodWsdeG/M/moWgqQAnlZAGVtJI1OgeF5fsPpXu4kctOfuZlGjVZXQNW34aOzm8r8S0eVZitPlbhcPiR4gT/aSMz/wd8lZlzZYsje/Jr8u/YtlwjjreZrGRmG8KMOzukV3lLmMppXFMvl4bxv6YFEmIuTsOhbLTwFgh7KYNjodLj/LsqRVfwz31PgWQFTEPICV7GCvgVlPRxnofqKSjgTWI4mxDhBpVcATvaoBl1L/6WLbFvBsoAUBItWwctO2xalKxF5szhGm8lccoc5MZr8kfE0uxMgsxz4er68iCID+rsCAQM="
         private const val SHARD_REMOTE_URL = "https://raw.githubusercontent.com/mbm110/MSN-GUARD/master/remote/shard-nodes.txt"
 
         private val PSIPHON_NON_INPROXY = listOf(
             "SSH", "OSSH", "TLS-OSSH", "UNFRONTED-MEEK-OSSH", "UNFRONTED-MEEK-HTTPS-OSSH",
             "UNFRONTED-MEEK-SESSION-TICKET-OSSH", "QUIC-OSSH", "SHADOWSOCKS-OSSH",
-            "FRONTED-MEEK-OSSH", "FRONTED-MEEK-CDN-OSSH", "FRONTED-MEEK-HTTP-OSSH",
-            "FRONTED-MEEK-CDN-HTTP-OSSH", "FRONTED-MEEK-QUIC-OSSH", "FRONTED-MEEK-CDN-QUIC-OSSH"
+            "FRONTED-MEEK-OSSH", "FRONTED-MEEK-HTTP-OSSH"
         )
-        private val PSIPHON_CDN = listOf("FRONTED-MEEK-CDN-OSSH", "FRONTED-MEEK-CDN-HTTP-OSSH", "FRONTED-MEEK-CDN-QUIC-OSSH")
+        private val PSIPHON_CDN = listOf("FRONTED-MEEK-OSSH", "FRONTED-MEEK-HTTP-OSSH")
         private val PSIPHON_CHAINED = listOf(
             "SSH", "OSSH", "TLS-OSSH", "UNFRONTED-MEEK-OSSH", "UNFRONTED-MEEK-HTTPS-OSSH",
             "UNFRONTED-MEEK-SESSION-TICKET-OSSH", "SHADOWSOCKS-OSSH", "FRONTED-MEEK-OSSH",
-            "FRONTED-MEEK-CDN-OSSH", "FRONTED-MEEK-HTTP-OSSH", "FRONTED-MEEK-CDN-HTTP-OSSH"
+            "FRONTED-MEEK-HTTP-OSSH"
         )
+
+        @Volatile private var sharedInstance: MultiEngineManager? = null
+        fun getInstance(context: Context): MultiEngineManager =
+            sharedInstance ?: synchronized(this) {
+                sharedInstance ?: MultiEngineManager(context.applicationContext).also { sharedInstance = it }
+            }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val opMutex = Mutex()
-    private val processes = HashMap<String, Process>()
+    private val startGeneration = java.util.concurrent.atomic.AtomicInteger(0)
+    private val processes = LinkedHashMap<String, MutableList<Process>>()
+    private val ptSessions = HashMap<String, MutableList<TorRuntime.PtSession>>()
     private val ports = HashMap<String, Int>().apply { EngineId.entries.forEach { put(it.key, it.defaultSocksPort) } }
+    private val upstreamEngineOf = HashMap<String, String>()
+    private val stoppingIntentionally = java.util.Collections.synchronizedSet(HashSet<Int>())
+
+    private fun pidOf(p: Process): Int = runCatching {
+        (p.javaClass.getMethod("pid").invoke(p) as? Number)?.toInt() ?: -1
+    }.getOrDefault(-1)
+
+    private fun markStopping(pid: Int) {
+        if (pid > 0) stoppingIntentionally.add(pid)
+    }
+
+    @Volatile private var activeChainMembers: List<String> = emptyList()
+    @Volatile private var currentVpnChainMembers: List<String> = emptyList()
+    @Volatile var onAllStopped: (() -> Unit)? = null
 
     private val _states = MutableStateFlow(EngineId.entries.associate { it.key to EngineUiState(it.key, socksPort = it.defaultSocksPort) })
     val states: StateFlow<Map<String, EngineUiState>> = _states.asStateFlow()
 
     fun stateOf(engine: EngineId): EngineUiState = _states.value[engine.key] ?: EngineUiState(engine.key, socksPort = engine.defaultSocksPort)
 
-    fun isRunning(engine: EngineId): Boolean = processes[engine.key]?.let { it.isAlive } == true && stateOf(engine).running
+    fun isRunning(engine: EngineId): Boolean {
+        val procs = synchronized(this) { processes[engine.key]?.toList().orEmpty() }
+        return procs.isNotEmpty() && procs.all { it.isAlive } && stateOf(engine).running
+    }
+
+    /** Returns a SOCKS5 Proxy for the active exit hop (or currently running engine), or null if none. */
+    fun activeSocksProxy(): Pair<Proxy, EngineUiState>? {
+        val exit = _states.value.values.firstOrNull { it.running && it.isPrimaryExit }
+            ?: _states.value.values.firstOrNull { it.running }
+            ?: return null
+        return Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", exit.socksPort)) to exit
+    }
 
     private fun update(engine: EngineId, transform: (EngineUiState) -> EngineUiState) {
-        _states.value = _states.value + (engine.key to transform(_states.value[engine.key] ?: EngineUiState(engine.key, socksPort = engine.defaultSocksPort)))
+        synchronized(_states) {
+            val cur = _states.value[engine.key] ?: EngineUiState(engine.key, socksPort = engine.defaultSocksPort)
+            _states.value = _states.value + (engine.key to transform(cur))
+        }
     }
 
     @Synchronized
@@ -118,45 +191,122 @@ class MultiEngineManager(private val context: Context) {
         return f
     }
 
-    /** Kill orphaned engine processes of our own UID left over from a previous app process death. */
-    private fun killStaleProcesses(binaryName: String, excludePid: Int = -1) {
+    /**
+     * Kills leftover processes of OUR uid for a specific engine on its port/workDir, without touching
+     * sibling instances of the same binary (e.g. libpnisingbox.so for sing-box vs AnyTLS vs Opera bridge).
+     */
+    private fun killStaleForEngine(engine: EngineId, port: Int) {
         val myUid = android.os.Process.myUid()
         runCatching {
             File("/proc").listFiles { f -> f.name.all { it.isDigit() } }?.forEach { dir ->
                 val pid = dir.name.toIntOrNull() ?: return@forEach
-                if (pid == android.os.Process.myPid() || pid == excludePid) return@forEach
+                if (pid == android.os.Process.myPid() || stoppingIntentionally.contains(pid)) return@forEach
                 val cmd = runCatching { File(dir, "cmdline").readBytes() }.getOrNull() ?: return@forEach
-                val first = String(cmd.takeWhile { it != 0.toByte() }.toByteArray(), Charsets.UTF_8)
-                if (!first.endsWith("/$binaryName") && first != binaryName) return@forEach
+                if (cmd.isEmpty()) return@forEach
+                val args = String(cmd, Charsets.UTF_8).split('\u0000').map { it.trim() }.filter { it.isNotEmpty() }
+                val first = args.firstOrNull().orEmpty()
+                val fullCmd = args.joinToString(" ")
+                val binMatch = first.endsWith("/${engine.binaryName}") || first == engine.binaryName ||
+                    (engine == EngineId.OPERA_VPN && first.endsWith("/libpnisingbox.so") && fullCmd.contains("opera-socks-bridge"))
+                if (!binMatch) return@forEach
+                val belongsToEngine = fullCmd.contains("engine-work/${engine.key}") ||
+                    fullCmd.contains("127.0.0.1:$port") || fullCmd.contains(":$port ") || fullCmd.contains("port $port") ||
+                    (engine == EngineId.TOR && fullCmd.contains("engine-work/tor"))
+                if (!belongsToEngine) return@forEach
+                if (engine == EngineId.SHARD && fullCmd.contains("xray-work")) return@forEach
                 val status = runCatching { File(dir, "status").readText() }.getOrNull() ?: return@forEach
                 val uidLine = status.lineSequence().firstOrNull { it.startsWith("Uid:") } ?: return@forEach
                 val u = uidLine.removePrefix("Uid:").trim().split(Regex("\\s+")).firstOrNull()?.toIntOrNull()
                 if (u == myUid) {
+                    stoppingIntentionally.add(pid)
                     runCatching { android.os.Process.killProcess(pid) }
                 }
             }
         }
     }
 
-    fun buildPsiphonConfigJson(port: Int, workDir: File, stateDir: File, region: String, shape: String): String {
+    /** Synchronous, non-suspending teardown of every managed engine and helper process (no ANR, no leaked children). */
+    fun emergencyStopAllSync() {
+        startGeneration.incrementAndGet()
+        vpnEngineJob?.cancel()
+        vpnEngineJob = null
+        activeChainMembers = emptyList()
+        currentVpnChainMembers = emptyList()
+
+        val snapshotProcs: List<Process>
+        val snapshotPts: List<TorRuntime.PtSession>
+        synchronized(this) {
+            snapshotProcs = processes.values.flatten()
+            snapshotPts = ptSessions.values.flatten()
+            processes.clear()
+            ptSessions.clear()
+            upstreamEngineOf.clear()
+        }
+        snapshotPts.forEach { runCatching { it.process.outputStream.close() }; runCatching { it.process.destroy() } }
+        snapshotProcs.forEach { p -> markStopping(pidOf(p)); runCatching { p.destroy() } }
+        killNativeProcessesByUid(matchAllManaged = true)
+        Thread.sleep(120)
+        snapshotProcs.forEach { p ->
+            if (p.isAlive) runCatching { p.destroyForcibly() }
+        }
+        _states.value = EngineId.entries.associate {
+            val prevLogs = stateOf(it).logs
+            it.key to EngineUiState(it.key, socksPort = it.defaultSocksPort, detail = "Stopped", logs = prevLogs)
+        }
+        runCatching { onAllStopped?.invoke() }
+    }
+
+    private fun killNativeProcessesByUid(matchAllManaged: Boolean) {
+        val myUid = android.os.Process.myUid()
+        runCatching {
+            File("/proc").listFiles { f -> f.name.all { it.isDigit() } }?.forEach { dir ->
+                val pid = dir.name.toIntOrNull() ?: return@forEach
+                if (pid == android.os.Process.myPid()) return@forEach
+                val cmd = runCatching { File(dir, "cmdline").readBytes() }.getOrNull() ?: return@forEach
+                if (cmd.isEmpty()) return@forEach
+                val args = String(cmd, Charsets.UTF_8).split('\u0000').filter { it.isNotEmpty() }
+                val first = args.firstOrNull().orEmpty()
+                val base = first.substringAfterLast('/')
+                if (base !in EngineId.ALL_BINARY_NAMES) return@forEach
+                val full = args.joinToString(" ")
+                // Only kill our engine workDir / ports or (for Stop All) any of our UID's managed binaries.
+                val isOurs = full.contains("/engine-work/") || full.contains("liblyrebird.so") ||
+                    (matchAllManaged && !full.contains("xray-work")) || full.contains("127.0.0.1:183")
+                if (!isOurs) return@forEach
+                val status = runCatching { File(dir, "status").readText() }.getOrNull() ?: return@forEach
+                val uidLine = status.lineSequence().firstOrNull { it.startsWith("Uid:") } ?: return@forEach
+                val u = uidLine.removePrefix("Uid:").trim().split(Regex("\\s+")).firstOrNull()?.toIntOrNull()
+                if (u == myUid) {
+                    stoppingIntentionally.add(pid)
+                    runCatching { android.os.Process.killProcess(pid) }
+                }
+            }
+        }
+    }
+
+    fun buildPsiphonConfigJson(port: Int, workDir: File, stateDir: File, region: String, shape: String, upstreamProxyUrl: String? = null): String {
         val root = JSONObject()
         root.put("PropagationChannelId", "FFFFFFFFFFFFFFFF")
         root.put("SponsorId", "FFFFFFFFFFFFFFFF")
-        root.put("RemoteServerListURLs", JSONArray().put(JSONObject().put("URL", PSIPHON_LIST_URL_B64)))
+        root.put("RemoteServerListURLs", JSONArray().put(JSONObject().put("URL", PSIPHON_URL_B64)))
         root.put("RemoteServerListSignaturePublicKey", PSIPHON_SIGN_PUBKEY)
         root.put("InproxyTunnelProtocolPreferProbability", 0.0)
         root.put("InproxyTunnelProtocolSelectionProbability", 0.0)
-        when (shape.lowercase()) {
-            "cdn" -> {
-                root.put("LimitTunnelProtocols", JSONArray(PSIPHON_CDN))
-                root.put("DisableTactics", true)
-                root.put("FrontedMeekCDNScanUseBuiltInSpec", true)
+        if (!upstreamProxyUrl.isNullOrBlank()) {
+            root.put("UpstreamProxyURL", upstreamProxyUrl)
+            root.put("LimitTunnelProtocols", JSONArray(PSIPHON_CHAINED))
+        } else {
+            when (shape.lowercase()) {
+                "cdn" -> {
+                    root.put("LimitTunnelProtocols", JSONArray(PSIPHON_CDN))
+                    root.put("DisableTactics", true)
+                }
+                "direct" -> {
+                    root.put("LimitTunnelProtocols", JSONArray(PSIPHON_NON_INPROXY.filter { !it.startsWith("FRONTED") }))
+                    root.put("DisableTactics", true)
+                }
+                else -> root.put("LimitTunnelProtocols", JSONArray(PSIPHON_NON_INPROXY))
             }
-            "direct" -> {
-                root.put("LimitTunnelProtocols", JSONArray(PSIPHON_NON_INPROXY.filter { !it.startsWith("FRONTED") }))
-                root.put("DisableTactics", true)
-            }
-            else -> root.put("LimitTunnelProtocols", JSONArray(PSIPHON_NON_INPROXY))
         }
         root.put("DataRootDirectory", stateDir.absolutePath)
         root.put("LocalSocksProxyPort", port)
@@ -171,133 +321,345 @@ class MultiEngineManager(private val context: Context) {
         return root.toString(2)
     }
 
-    suspend fun start(engine: EngineId, options: EngineOptions = EngineOptions()): Result<EngineUiState> = withContext(Dispatchers.IO) {
-        opMutex.withLock {
-            // One active managed engine at a time unless chaining over another local engine upstream
-            if (options.chainUpstream.isBlank()) {
-                for (other in EngineId.entries) {
-                    if (other != engine) stopLocked(other)
-                }
+    private fun resolveUnderlays(engine: EngineId, options: EngineOptions): List<EngineId> {
+        val list = mutableListOf<EngineId>()
+        // Explicit underlay chips in order (first = closest to ISP)
+        for (k in options.chainUnderlays) {
+            val e = EngineId.fromKey(k)
+            if (e != null && e != engine && e !in list) list.add(e)
+        }
+        // Legacy chainUpstream pointing to a known local engine port also implies that engine must run.
+        val ext = options.chainUpstream.trim()
+        if (ext.isNotBlank()) {
+            val hp = runCatching { TorRuntime.upstreamHostPort(ext) }.getOrNull()
+            val p = hp?.substringAfterLast(':')?.toIntOrNull()
+            val localEngine = EngineId.entries.firstOrNull { it.defaultSocksPort == p } ?: ports.entries.firstOrNull { it.value == p }?.key?.let { EngineId.fromKey(it) }
+            val isLoopback = hp != null && (hp.startsWith("127.0.0.1:") || hp.startsWith("localhost:"))
+            if (localEngine != null && isLoopback && localEngine != engine && localEngine !in list) {
+                list.add(0, localEngine)
             }
-            stopLocked(engine)
-            killStaleProcesses(engine.binaryName)
+        }
+        return list
+    }
 
-            val port = engine.defaultSocksPort
-            ports[engine.key] = port
-            _states.value = _states.value + (engine.key to EngineUiState(engine.key, starting = true, socksPort = port, detail = "Starting ${engine.title}…"))
+    suspend fun start(engine: EngineId, options: EngineOptions = EngineOptions()): Result<EngineUiState> =
+        startInternal(engine, options, keepSystemVpn = false)
+
+    private suspend fun startInternal(engine: EngineId, options: EngineOptions, keepSystemVpn: Boolean): Result<EngineUiState> = withContext(Dispatchers.IO) {
+        opMutex.withLock {
             try {
-                val exe = nativeExe(engine.binaryName)
-                val workDir = File(context.filesDir, "engine-work/${engine.key}").apply { mkdirs() }
-                val args: MutableList<String>
-                val extraEnv = hashMapOf(
-                    "HOME" to workDir.absolutePath,
-                    "TMPDIR" to workDir.absolutePath,
-                    "SSL_CERT_DIR" to "/system/etc/security/cacerts:/apex/com.android.conscrypt/cacerts"
-                )
-                var verifyTimeoutMs = 150_000L
+                // Stop old TUN before replacing its backend so device traffic never blackholes on a dead port.
+                if (!keepSystemVpn && (AetherVpnService.state.value.connected || AetherVpnService.state.value.connecting || AetherVpnService.instanceAlive)) {
+                    AetherVpnService.stopService(context)
+                    awaitServiceStopped(6000)
+                }
+                vpnEngineJob?.cancel()
+                vpnEngineJob = null
 
-                when (engine) {
-                    EngineId.AETHER -> {
-                        val t = options.transport.lowercase()
-                        args = mutableListOf(exe.absolutePath)
-                        when (t) {
-                            "wg", "wireguard" -> args.add("--wg")
-                            "gool" -> args.add("--gool")
-                            "gool_classic" -> args.add("--gool-classic")
-                            "mim" -> args.add("--mim")
-                            else -> {
-                                args.add("--masque")
-                                if (t == "masque_h2" || t == "h2") args.add("--h2")
-                            }
-                        }
-                        args.addAll(listOf("--scan", "turbo", "--bind", "127.0.0.1:$port",
-                            "--config", File(workDir, "aether-wg.toml").absolutePath,
-                            "--masque-config", File(workDir, "aether-masque.toml").absolutePath))
-                        if (options.peer.isNotBlank()) args.addAll(listOf("--peer", options.peer.trim()))
-                        if (options.chainUpstream.isNotBlank()) {
-                            val up = options.chainUpstream.trim().let { if (it.contains("://")) it else "socks5://$it" }
-                            args.addAll(listOf("--upstream", up))
-                            log(engine, "Chaining Aether upstream via $up")
-                        }
-                        log(engine, "Starting Aether core transport=$t port=$port (turbo endpoint scan)")
-                    }
+                val myGen = startGeneration.get()
+                val underlays = resolveUnderlays(engine, options)
+                val sequence = underlays + engine
+                val chainSummary = sequence.joinToString(" → ") { it.title }
+                log(engine, "Chain plan: $chainSummary (exit IP = ${engine.title})")
 
-                    EngineId.PSIPHON -> {
-                        val dataRoot = File(workDir, "state").apply { mkdirs() }
-                        val entriesFile = File(workDir, "server_entries.txt")
-                        if (!entriesFile.exists() || entriesFile.length() < 1000) {
-                            context.assets.open("psiphon_server_entries.txt").use { input ->
-                                entriesFile.outputStream().use { output -> input.copyTo(output) }
-                            }
-                        }
-                        val configFile = File(workDir, "psiphon-config.json")
-                        configFile.writeText(buildPsiphonConfigJson(port, workDir, dataRoot, options.region, options.psiphonShape))
-                        args = mutableListOf(
-                            exe.absolutePath,
-                            "-config", configFile.absolutePath,
-                            "-dataRootDirectory", dataRoot.absolutePath,
-                            "-serverList", entriesFile.absolutePath
-                        )
-                        verifyTimeoutMs = 180_000L
-                        log(engine, "Starting psiphon-tunnel-core region=${options.region.ifBlank { "auto" }} shape=${options.psiphonShape} port=$port")
-                    }
+                // Clean all previous managed processes before building a fresh chain.
+                stopAllManagedLocked()
+                emergencyKillUnmanagedOrphans()
 
-                    EngineId.SHARD -> {
-                        val rawLinks = loadShardPoolLinks(engine, options)
-                        val candidates = ShardPoolBuilder.parseLinks(rawLinks)
-                        require(candidates.isNotEmpty()) { "SHARD pool had no parseable VLESS/Trojan/VMess/SS links" }
-                        log(engine, "Parsed ${candidates.size} SHARD nodes; racing TCP reachability…")
-                        val ranked = raceCandidates(candidates)
-                        require(ranked.isNotEmpty()) { "None of ${candidates.size} SHARD nodes answered TCP handshake" }
-                        log(engine, "${ranked.size} nodes TCP-reachable; launching Xray SHARD pool on 127.0.0.1:$port")
-                        val cfgFile = File(workDir, "shard-config.json")
-                        var chosen: List<ShardPoolBuilder.ShardCandidate> = ranked.take(8)
-                        var lastErr = ""
-                        var procStarted: Process? = null
-                        for (round in 1..3) {
-                            cfgFile.writeText(ShardPoolBuilder.buildClientConfig(chosen, port))
-                            val p = spawnProcess(engine, listOf(exe.absolutePath, "run", "-c", cfgFile.absolutePath), workDir, extraEnv)
-                            procStarted = p
-                            val ready = waitForSocksAndHttps(engine, p, port, 30_000L)
-                            if (ready.first) {
-                                processes[engine.key] = p
-                                finishConnected(engine, port, ready.second, "SHARD pool (${chosen.size} active nodes, ${ranked.size} reachable)")
-                                return@withContext Result.success(stateOf(engine))
-                            } else {
-                                lastErr = ready.second
-                                runCatching { p.destroy() }
-                                runCatching { p.waitFor(2, TimeUnit.SECONDS) }
-                                runCatching { if (p.isAlive) p.destroyForcibly() }
-                                chosen = ranked.drop(round * 8).take(8).ifEmpty { ranked.take(8) }
-                                log(engine, "SHARD batch $round failed HTTPS verification ($lastErr); rotating node subset…")
-                            }
-                        }
-                        procStarted?.let { runCatching { it.destroyForcibly() } }
-                        throw IllegalStateException("SHARD HTTPS tunnel verification failed: ${lastErr.take(200)}")
-                    }
-
-                    EngineId.LANTERN -> {
-                        args = mutableListOf(exe.absolutePath, "-socks", "127.0.0.1:$port", "-dir", workDir.absolutePath)
-                        verifyTimeoutMs = 180_000L
-                        log(engine, "Starting Lantern radiance core on SOCKS 127.0.0.1:$port")
+                // If chainUpstream pointed to an internal engine port that we already chained natively, drop the redundant external URL.
+                val internalPorts = sequence.map { it.defaultSocksPort }.toSet()
+                val extUpstream = options.chainUpstream.trim().let { u ->
+                    if (u.isBlank()) "" else {
+                        val port = runCatching { TorRuntime.upstreamHostPort(u).substringAfterLast(':').toInt() }.getOrDefault(-1)
+                        if (port in internalPorts) "" else u
                     }
                 }
 
-                val proc = spawnProcess(engine, args, workDir, extraEnv)
-                processes[engine.key] = proc
-                val (ok, info) = waitForSocksAndHttps(engine, proc, port, verifyTimeoutMs)
-                if (!ok) throw IllegalStateException(info)
-                finishConnected(engine, port, info, "${engine.title} SOCKS5 verified on 127.0.0.1:$port")
-                Result.success(stateOf(engine))
+                var lastState: EngineUiState? = null
+                val startedHops = mutableListOf<EngineId>()
+                for ((idx, hop) in sequence.withIndex()) {
+                    if (startGeneration.get() != myGen) throw IllegalStateException("Stopped by user")
+                    val isExit = idx == sequence.lastIndex
+                    val hopUpstream = when {
+                        idx > 0 -> "socks5://127.0.0.1:${sequence[idx - 1].defaultSocksPort}"
+                        else -> extUpstream
+                    }
+                    if (idx > 0) synchronized(this) { upstreamEngineOf[hop.key] = sequence[idx - 1].key }
+
+                    val hopOpts = if (hop == engine) options.copy(chainUpstream = hopUpstream) else EngineOptions(chainUpstream = hopUpstream)
+                    val hopRes = startSingleHop(hop, hopOpts, isExit, chainSummary)
+                    if (startGeneration.get() != myGen) throw IllegalStateException("Stopped by user")
+                    hopRes.onFailure { e ->
+                        log(engine, "Chain hop ${hop.title} failed: ${e.message}")
+                        throw IllegalStateException("${hop.title} (chain hop ${idx + 1}/${sequence.size}) failed: ${e.message}")
+                    }
+                    lastState = hopRes.getOrThrow()
+                    startedHops.add(hop)
+                }
+                activeChainMembers = sequence.map { it.key }
+                Result.success(lastState!!)
             } catch (e: Exception) {
-                log(engine, "Start failed: ${e.message}")
-                stopLocked(engine)
+                stopAllManagedLocked()
                 val msg = e.message ?: "${engine.title} failed to start"
-                update(engine) { it.copy(running = false, starting = false, error = msg, detail = msg) }
+                if (msg == "Stopped by user") {
+                    update(engine) { it.copy(running = false, starting = false, isPrimaryExit = false, error = null, detail = "Stopped") }
+                } else {
+                    update(engine) { it.copy(running = false, starting = false, isPrimaryExit = false, error = msg, detail = msg) }
+                }
                 Result.failure(e)
             }
         }
     }
+
+    private suspend fun emergencyKillUnmanagedOrphans() {
+        killNativeProcessesByUid(matchAllManaged = true)
+    }
+
+    private suspend fun startSingleHop(engine: EngineId, options: EngineOptions, isExit: Boolean, chainSummary: String): Result<EngineUiState> {
+        stopLocked(engine)
+        killStaleForEngine(engine, engine.defaultSocksPort)
+        val port = engine.defaultSocksPort
+        ports[engine.key] = port
+        _states.value = _states.value + (engine.key to EngineUiState(engine.key, starting = true, socksPort = port,
+            detail = "Starting ${engine.title}…", isPrimaryExit = isExit, chainSummary = chainSummary))
+        log(engine, "Starting ${engine.title} on 127.0.0.1:$port (role=${if (isExit) "exit" else "underlay"})")
+
+        val workDir = File(context.filesDir, "engine-work/${engine.key}").apply { mkdirs() }
+        val extraEnv = hashMapOf(
+            "HOME" to workDir.absolutePath,
+            "TMPDIR" to workDir.absolutePath,
+            "SSL_CERT_DIR" to "/system/etc/security/cacerts:/apex/com.android.conscrypt/cacerts"
+        )
+        val upstreamUrl = options.chainUpstream.trim().let { if (it.isNotBlank() && !it.contains("://")) "socks5://$it" else it }
+
+        suspend fun runAndVerify(cmd: List<String>, timeoutMs: Long): Pair<Boolean, String> {
+            val proc = spawnProcess(engine, cmd, workDir, extraEnv)
+            synchronized(this) { processes.getOrPut(engine.key) { mutableListOf() }.add(proc) }
+            return waitForSocksAndHttps(engine, proc, port, timeoutMs)
+        }
+
+        return try {
+            when (engine) {
+                EngineId.AETHER -> {
+                    val exe = nativeExe(engine.binaryName)
+                    val t = options.transport.lowercase()
+                    val args = mutableListOf(exe.absolutePath)
+                    when (t) {
+                        "wg", "wireguard" -> args.add("--wg")
+                        "gool" -> args.add("--gool")
+                        "gool_classic" -> args.add("--gool-classic")
+                        "mim" -> args.add("--mim")
+                        else -> {
+                            args.add("--masque")
+                            if (t == "masque_h2" || t == "h2") args.add("--h2")
+                        }
+                    }
+                    args.addAll(listOf("--scan", "turbo", "--bind", "127.0.0.1:$port",
+                        "--config", File(workDir, "aether-wg.toml").absolutePath,
+                        "--masque-config", File(workDir, "aether-masque.toml").absolutePath))
+                    if (options.peer.isNotBlank()) args.addAll(listOf("--peer", options.peer.trim()))
+                    if (upstreamUrl.isNotBlank()) {
+                        args.addAll(listOf("--upstream", upstreamUrl))
+                        log(engine, "Aether dialing upstream through $upstreamUrl")
+                    }
+                    val (ok, info) = runAndVerify(args, 180_000L)
+                    if (!ok) throw IllegalStateException(info)
+                    finishConnected(engine, port, info, exitDetail(engine, isExit, chainSummary))
+                }
+
+                EngineId.PSIPHON -> {
+                    val exe = nativeExe(engine.binaryName)
+                    val dataRoot = File(workDir, "state").apply { mkdirs() }
+                    val entriesFile = File(workDir, "server_entries.txt")
+                    if (!entriesFile.exists() || entriesFile.length() < 1000) {
+                        context.assets.open("psiphon_server_entries.txt").use { input ->
+                            entriesFile.outputStream().use { output -> input.copyTo(output) }
+                        }
+                    }
+                    val configFile = File(workDir, "psiphon-config.json")
+                    configFile.writeText(buildPsiphonConfigJson(port, workDir, dataRoot, options.region, options.psiphonShape, upstreamUrl.ifBlank { null }))
+                    log(engine, "Psiphon shape=${options.psiphonShape} region=${options.region.ifBlank { "auto" }} upstream=${upstreamUrl.ifBlank { "direct" }}")
+                    val (ok, info) = runAndVerify(listOf(exe.absolutePath, "-config", configFile.absolutePath,
+                        "-dataRootDirectory", dataRoot.absolutePath, "-serverList", entriesFile.absolutePath), 210_000L)
+                    if (!ok) throw IllegalStateException(info)
+                    finishConnected(engine, port, info, exitDetail(engine, isExit, chainSummary))
+                }
+
+                EngineId.SHARD -> {
+                    val exe = nativeExe(engine.binaryName)
+                    val upPort = if (upstreamUrl.isNotBlank()) TorRuntime.upstreamHostPort(upstreamUrl).substringAfterLast(':').toIntOrNull() else null
+                    val rawLinks = loadShardPoolLinks(engine, options, if (upPort != null) Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", upPort)) else null)
+                    val candidates = ShardPoolBuilder.parseLinks(rawLinks)
+                    require(candidates.isNotEmpty()) { "SHARD pool had no parseable VLESS/Trojan/VMess/SS links" }
+                    log(engine, "Parsed ${candidates.size} SHARD nodes; racing TCP reachability…")
+                    val ranked = raceCandidates(candidates)
+                    require(ranked.isNotEmpty()) { "None of ${candidates.size} SHARD nodes answered TCP handshake" }
+                    log(engine, "${ranked.size} nodes TCP-reachable; launching Xray SHARD pool on 127.0.0.1:$port (upstreamPort=$upPort)")
+                    val cfgFile = File(workDir, "shard-config.json")
+                    var chosen: List<ShardCandidate> = ranked.take(8)
+                    var lastErr = ""
+                    var verified: String? = null
+                    for (round in 1..3) {
+                        cfgFile.writeText(ShardPoolBuilder.buildClientConfig(chosen, port, upPort))
+                        val p = spawnProcess(engine, listOf(exe.absolutePath, "run", "-c", cfgFile.absolutePath), workDir, extraEnv)
+                        synchronized(this) { processes.getOrPut(engine.key) { mutableListOf() }.add(p) }
+                        val ready = withContext(Dispatchers.IO) { waitForSocksAndHttps(engine, p, port, 45_000L) }
+                        if (ready.first) {
+                            verified = ready.second
+                            break
+                        } else {
+                            lastErr = ready.second
+                            synchronized(this) { processes[engine.key]?.remove(p) }
+                            markStopping(pidOf(p))
+                            runCatching { p.destroy() }
+                            runCatching { p.waitFor(2, TimeUnit.SECONDS) }
+                            runCatching { if (p.isAlive) p.destroyForcibly() }
+                            chosen = ranked.drop(round * 8).take(8).ifEmpty { ranked.take(8) }
+                            log(engine, "SHARD batch $round failed verification ($lastErr); rotating node subset…")
+                        }
+                    }
+                    if (verified == null) throw IllegalStateException("SHARD HTTPS tunnel verification failed: ${lastErr.take(200)}")
+                    finishConnected(engine, port, verified!!, exitDetail(engine, isExit, chainSummary))
+                }
+
+                EngineId.LANTERN -> {
+                    require(upstreamUrl.isBlank()) { "Lantern core has no native upstream-chain flag. Use Lantern as an underlay (chain another engine over Lantern) or choose a different chain order." }
+                    val exe = nativeExe(engine.binaryName)
+                    val (ok, info) = runAndVerify(listOf(exe.absolutePath, "-socks", "127.0.0.1:$port", "-dir", workDir.absolutePath), 180_000L)
+                    if (!ok) throw IllegalStateException(info)
+                    finishConnected(engine, port, info, exitDetail(engine, isExit, chainSummary))
+                }
+
+                EngineId.TOR -> {
+                    val mode = options.torMode.lowercase().ifBlank { "obfs4" }
+                    val bridges = TorRuntime.resolveBridgeSet(mode, options.torCustomBridges)
+                    var ptListeners: Map<String, String> = emptyMap()
+                    if (bridges.isNotEmpty()) {
+                        val transports = bridges.map { it.substringBefore(' ') }.distinct()
+                        log(engine, "Starting Lyrebird PT for ${transports.joinToString()} (${bridges.size} bridges, upstream=${upstreamUrl.ifBlank { "none" }})")
+                        val pt = withContext(Dispatchers.IO) { TorRuntime.startManagedPt(context, workDir, transports, upstreamUrl, { msg -> log(engine, msg) }) }
+                        synchronized(this) { ptSessions.getOrPut(engine.key) { mutableListOf() }.add(pt) }
+                        ptListeners = pt.listeners
+                    }
+                    val torrc = TorRuntime.writeTorrc(workDir, port, mode, options.torCustomBridges, ptListeners, upstreamUrl)
+                    val exe = nativeExe(engine.binaryName)
+                    log(engine, "Launching Tor ${if (bridges.isEmpty()) "direct" else mode} mode (upstream=${upstreamUrl.ifBlank { "none" }})")
+                    val (ok, info) = runAndVerify(listOf(exe.absolutePath, "-f", torrc.absolutePath), if (mode == "meek" || mode == "snowflake") 240_000L else 210_000L)
+                    if (!ok) throw IllegalStateException(info)
+                    finishConnected(engine, port, info, exitDetail(engine, isExit, chainSummary))
+                }
+
+                EngineId.SINGBOX -> {
+                    val exe = nativeExe(engine.binaryName)
+                    if (options.singBoxProtocol.lowercase() == "outline") {
+                        require(upstreamUrl.isBlank()) { "Outline mobileproxy mode has no generic SOCKS upstream flag. Use Outline as an underlay or choose sing-box mode with detour chaining." }
+                        log(engine, "Starting Outline mobileproxy stealth proxy with transport '${options.outlineTransport}'")
+                        val (ok, info) = runAndVerify(listOf(exe.absolutePath, "--mode", "outline", "--listen", "127.0.0.1:$port",
+                            "--transport", options.outlineTransport.ifBlank { "split:3|tlsfrag:5" }), 120_000L)
+                        if (!ok) throw IllegalStateException(info)
+                        finishConnected(engine, port, info, exitDetail(engine, isExit, chainSummary))
+                    } else {
+                        val cfgText = SingBoxProfileBuilder.buildConfig(
+                            input = options.singBoxLinks, port = port, defaultProtocol = options.singBoxProtocol,
+                            password = options.password, serverAddress = options.peer, chainUpstream = upstreamUrl
+                        )
+                        val cfgFile = File(workDir, "singbox-config.json").apply { writeText(cfgText) }
+                        log(engine, "Launching sing-box (protocol=${options.singBoxProtocol}, chain=${upstreamUrl.ifBlank { "none" }})")
+                        val (ok, info) = runAndVerify(listOf(exe.absolutePath, "--mode", "singbox", "--config", cfgFile.absolutePath), 150_000L)
+                        if (!ok) throw IllegalStateException(info)
+                        finishConnected(engine, port, info, exitDetail(engine, isExit, chainSummary))
+                    }
+                }
+
+                EngineId.ANYTLS -> {
+                    val exe = nativeExe(engine.binaryName)
+                    val links = options.singBoxLinks.ifBlank { options.customShardLinks }
+                    val cfgText = SingBoxProfileBuilder.buildConfig(
+                        input = links, port = port, defaultProtocol = "anytls",
+                        password = options.password, serverAddress = options.peer, chainUpstream = upstreamUrl
+                    )
+                    val cfgFile = File(workDir, "anytls-singbox.json").apply { writeText(cfgText) }
+                    log(engine, "Launching AnyTLS via sing-box core on 127.0.0.1:$port (chain=${upstreamUrl.ifBlank { "none" }})")
+                    val (ok, info) = runAndVerify(listOf(exe.absolutePath, "--mode", "singbox", "--config", cfgFile.absolutePath), 150_000L)
+                    if (!ok) throw IllegalStateException(info)
+                    finishConnected(engine, port, info, exitDetail(engine, isExit, chainSummary))
+                }
+
+                EngineId.PNIFOX_CORE -> {
+                    val exe = nativeExe(engine.binaryName)
+                    val args = mutableListOf(
+                        exe.absolutePath, "-mode", "proxy", "-bind", "127.0.0.1:$port",
+                        "-http-bind", "127.0.0.1:${port + 100}",
+                        "-identity", File(workDir, "pnifox-identity.json").absolutePath,
+                        "-gateway-cache", File(workDir, "gateway-cache.json").absolutePath,
+                        "-psiphon-cache", File(workDir, "psiphon-cache").absolutePath,
+                        "-bypass-iran=false", "-allow-direct-fallback=false", "-fragment=true", "-stun-preamble=true"
+                    )
+                    when (options.pnifoxMode.lowercase()) {
+                        "mim" -> args.addAll(listOf("-native-masque=true", "-mim=true", "-psiphon-fallback=false"))
+                        "foreign_ip" -> {
+                            args.addAll(listOf("-native-masque=true", "-foreign-ip=true", "-psiphon-fallback=true"))
+                            val cc = options.region.trim().uppercase()
+                            if (cc.matches(Regex("^[A-Z]{2}$"))) args.addAll(listOf("-country", cc))
+                        }
+                        else -> args.addAll(listOf("-native-masque=true", "-masque-transport", "auto", "-psiphon-fallback=true"))
+                    }
+                    if (upstreamUrl.isNotBlank()) {
+                        args.addAll(listOf("-upstream-socks", TorRuntime.upstreamUrl(upstreamUrl, "socks5")))
+                    }
+                    log(engine, "Launching PNIFOX Core (${options.pnifoxMode}) on 127.0.0.1:$port")
+                    val (ok, info) = runAndVerify(args, 180_000L)
+                    if (!ok) throw IllegalStateException(info)
+                    finishConnected(engine, port, info, exitDetail(engine, isExit, chainSummary))
+                }
+
+                EngineId.OPERA_VPN -> {
+                    val operaExe = nativeExe(engine.binaryName)
+                    val httpPort = port + 100
+                    val country = when (options.region.trim().uppercase()) {
+                        "US", "CA", "AM" -> "AM"
+                        "JP", "SG", "AS", "KR" -> "AS"
+                        "SE" -> "SE"
+                        else -> "EU"
+                    }
+                    val operaArgs = mutableListOf(
+                        operaExe.absolutePath, "-bind-address", "127.0.0.1:$httpPort", "-country", country,
+                        "-server-selection", "fastest", "-init-retries", "3", "-timeout", "20s",
+                        "-bootstrap-dns", "dns://1.1.1.1,dns://8.8.8.8"
+                    )
+                    if (upstreamUrl.isNotBlank()) {
+                        val socksUrl = TorRuntime.upstreamUrl(upstreamUrl, "socks5")
+                        operaArgs.addAll(listOf("-proxy", socksUrl, "-api-proxy", socksUrl))
+                    }
+                    log(engine, "Launching Opera VPN Surfeasy HTTP proxy on 127.0.0.1:$httpPort (country=$country, chain=${upstreamUrl.ifBlank { "none" }})")
+                    val operaProc = spawnProcess(engine, operaArgs, workDir, extraEnv)
+                    synchronized(this) { processes.getOrPut(engine.key) { mutableListOf() }.add(operaProc) }
+                    val httpReady = withContext(Dispatchers.IO) { waitForTcpPort(httpPort, operaProc, 35_000L) }
+                    if (!httpReady) throw IllegalStateException("Opera VPN HTTP listener did not open on 127.0.0.1:$httpPort (SurfEasy API may be unreachable)")
+
+                    // Bridge Opera's HTTP CONNECT proxy into a local SOCKS5 listener on engine.defaultSocksPort
+                    val sbExe = nativeExe("libpnisingbox.so")
+                    val bridgeCfg = File(workDir, "opera-socks-bridge.json").apply {
+                        writeText(SingBoxProfileBuilder.buildHttpToSocksBridgeConfig(httpPort, port))
+                    }
+                    val (ok, info) = runAndVerify(listOf(sbExe.absolutePath, "--mode", "singbox", "--config", bridgeCfg.absolutePath), 120_000L)
+                    if (!ok) throw IllegalStateException(info)
+                    finishConnected(engine, port, info, exitDetail(engine, isExit, chainSummary) + " (SOCKS bridge -> Opera HTTP)")
+                }
+            }
+            Result.success(stateOf(engine))
+        } catch (e: Exception) {
+            log(engine, "Start failed: ${e.message}")
+            stopLocked(engine)
+            val msg = e.message ?: "${engine.title} failed to start"
+            update(engine) { it.copy(running = false, starting = false, isPrimaryExit = false, error = msg, detail = msg) }
+            Result.failure(e)
+        }
+    }
+
+    private fun exitDetail(engine: EngineId, isExit: Boolean, chainSummary: String): String =
+        if (isExit) "Exit active via $chainSummary (SOCKS 127.0.0.1:${engine.defaultSocksPort})"
+        else "Chain underlay running on 127.0.0.1:${engine.defaultSocksPort}"
 
     private suspend fun finishConnected(engine: EngineId, port: Int, traceInfo: String, detail: String) {
         val ip = Regex("(?m)^ip=([^\\r\\n]+)").find(traceInfo)?.groupValues?.get(1)?.trim().orEmpty()
@@ -306,18 +668,39 @@ class MultiEngineManager(private val context: Context) {
             it.copy(running = true, starting = false, socksPort = port, detail = detail, exitIp = ip, exitCountry = loc,
                 error = null, startedAt = System.currentTimeMillis())
         }
-        log(engine, "Connected! Exit IP=${ip.ifBlank { "ok" }} country=${loc.ifBlank { "?" }}")
+        log(engine, "Connected & HTTPS-verified! Exit IP=${ip.ifBlank { "ok" }} country=${loc.ifBlank { "?" }}")
     }
 
     private fun spawnProcess(engine: EngineId, cmd: List<String>, workDir: File, env: Map<String, String>): Process {
         val pb = ProcessBuilder(cmd).directory(workDir).redirectErrorStream(true)
         pb.environment().putAll(env)
+        pb.environment()["LD_LIBRARY_PATH"] = context.applicationInfo.nativeLibraryDir
         val p = pb.start()
         Thread {
             try {
                 p.inputStream.bufferedReader().useLines { lines -> lines.forEach { line -> log(engine, line) } }
             } catch (_: Exception) {}
-        }.apply { isDaemon = true; name = "${engine.key}-log-reader" }.start()
+        }.apply { isDaemon = true; name = "${engine.key}-log-${pidOf(p)}" }.start()
+        // Watch unexpected process death -> fail-closed so traffic never silently reverts or blackholes.
+        Thread {
+            val code = runCatching { p.waitFor() }.getOrDefault(-999)
+            val stillTracked = synchronized(this@MultiEngineManager) { processes[engine.key]?.contains(p) == true }
+            if (stillTracked && !stoppingIntentionally.contains(pidOf(p))) {
+                log(engine, "Process exited unexpectedly (code $code); stopping chain/VPN for fail-closed safety")
+                scope.launch {
+                    opMutex.withLock {
+                        val anyOtherTracked = synchronized(this@MultiEngineManager) { processes[engine.key]?.contains(p) == true }
+                        if (anyOtherTracked) {
+                            stopAllManagedLocked()
+                            activeChainMembers = emptyList()
+                            if (AetherVpnService.state.value.connected) AetherVpnService.stopService(context)
+                            update(engine) { s -> s.copy(running = false, starting = false, isPrimaryExit = false, error = "${engine.title} exited unexpectedly (code $code)", detail = "Stopped after core exit") }
+                            runCatching { onAllStopped?.invoke() }
+                        }
+                    }
+                }
+            }
+        }.apply { isDaemon = true; name = "${engine.key}-watch-${pidOf(p)}" }.start()
         return p
     }
 
@@ -326,14 +709,23 @@ class MultiEngineManager(private val context: Context) {
         true
     }.getOrDefault(false)
 
+    private suspend fun waitForTcpPort(port: Int, proc: Process, timeoutMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (!proc.isAlive) return false
+            if (runCatching { Socket().use { it.connect(InetSocketAddress("127.0.0.1", port), 500) }; true }.getOrDefault(false)) return true
+            delay(1000)
+        }
+        return false
+    }
+
     private suspend fun probeViaSocks(port: Int): String? {
         val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))
         val client = HttpClients.proxiedBuilder(proxy, 7, 10).callTimeout(14, TimeUnit.SECONDS).build()
-        // Cloudflare trace gives exit IP + country code; generate_204 as connectivity fallback
-        val urls = listOf("https://www.cloudflare.com/cdn-cgi/trace", "https://www.gstatic.com/generate_204")
+        val urls = listOf("https://www.cloudflare.com/cdn-cgi/trace?nocache=${System.currentTimeMillis()}", "https://www.gstatic.com/generate_204")
         for (u in urls) {
             try {
-                val r = client.newCall(Request.Builder().url(u).header("User-Agent", "Mozilla/5.0").build()).awaitResponse()
+                val r = client.newCall(Request.Builder().url(u).header("User-Agent", "Mozilla/5.0").header("Cache-Control", "no-cache").build()).awaitResponse()
                 r.use { resp ->
                     if (resp.isSuccessful) {
                         val body = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
@@ -372,15 +764,13 @@ class MultiEngineManager(private val context: Context) {
         return false to "$lastMsg. Logs: ${tail.take(350)}"
     }
 
-    private suspend fun loadShardPoolLinks(engine: EngineId, options: EngineOptions): String {
-        if (options.customShardLinks.trim().isNotBlank()) {
-            return options.customShardLinks
-        }
+    private suspend fun loadShardPoolLinks(engine: EngineId, options: EngineOptions, fetchProxy: Proxy? = null): String {
+        if (options.customShardLinks.trim().isNotBlank()) return options.customShardLinks
         val workDir = File(context.filesDir, "engine-work/${engine.key}").apply { mkdirs() }
         val cache = File(workDir, "remote-nodes.txt")
         if (options.refreshShardRemote) {
             try {
-                val client = HttpClients.proxiedBuilder(null, 8, 12).callTimeout(18, TimeUnit.SECONDS).build()
+                val client = HttpClients.proxiedBuilder(fetchProxy, 8, 12).callTimeout(18, TimeUnit.SECONDS).build()
                 val body = client.newCall(Request.Builder().url(SHARD_REMOTE_URL).build()).awaitResponse().use { r ->
                     if (!r.isSuccessful) throw IllegalStateException("HTTP ${r.code}")
                     r.body?.string().orEmpty()
@@ -398,7 +788,7 @@ class MultiEngineManager(private val context: Context) {
         return context.assets.open("shard_seed.txt").bufferedReader().use { it.readText() }
     }
 
-    private suspend fun raceCandidates(candidates: List<ShardPoolBuilder.ShardCandidate>): List<ShardPoolBuilder.ShardCandidate> = coroutineScope {
+    private suspend fun raceCandidates(candidates: List<ShardCandidate>): List<ShardCandidate> = coroutineScope {
         val sem = Semaphore(40)
         candidates.map { c ->
             async(Dispatchers.IO) {
@@ -415,80 +805,126 @@ class MultiEngineManager(private val context: Context) {
     }
 
     suspend fun stop(engine: EngineId): Result<Unit> = withContext(Dispatchers.IO) {
-        opMutex.withLock {
-            stopLocked(engine)
-            Result.success(Unit)
+        startGeneration.incrementAndGet()
+        // Synchronous process kill immediately (does not wait on start mutex).
+        val toStop = mutableSetOf(engine.key)
+        val currentUpstreams = synchronized(this) { upstreamEngineOf.toMap() }
+        var changed = true
+        while (changed) {
+            changed = false
+            for ((overlay, underlay) in currentUpstreams) {
+                if (underlay in toStop && overlay !in toStop) { toStop.add(overlay); changed = true }
+            }
         }
+        val vpnInvolved = currentVpnChainMembers.any { it in toStop } || (currentVpnChainMembers.isEmpty() && AetherVpnService.state.value.connected)
+        if (vpnInvolved) {
+            AetherVpnService.stopService(context)
+            return@withContext Result.success(Unit)
+        }
+        for (key in toStop.reversed()) EngineId.fromKey(key)?.let { stopLocked(it) }
+        activeChainMembers = activeChainMembers.filter { it !in toStop }
+        if (activeChainMembers.isEmpty()) runCatching { onAllStopped?.invoke() }
+        Result.success(Unit)
     }
 
-    @Synchronized
+    private fun stopAllManagedLocked() {
+        EngineId.entries.forEach { stopLocked(it) }
+        activeChainMembers = emptyList()
+        synchronized(this) { upstreamEngineOf.clear() }
+    }
+
+    suspend fun stopAll() = withContext(Dispatchers.IO) {
+        AetherVpnService.stopService(context)
+        emergencyStopAllSync()
+        Unit
+    }
+
     private fun stopLocked(engine: EngineId) {
-        val p = processes.remove(engine.key)
-        if (p != null) {
+        val list: List<Process>
+        val pts: List<TorRuntime.PtSession>
+        synchronized(this) {
+            list = processes.remove(engine.key)?.toList().orEmpty()
+            pts = ptSessions.remove(engine.key)?.toList().orEmpty()
+            upstreamEngineOf.remove(engine.key)
+        }
+        pts.forEach { runCatching { it.process.outputStream.close() }; markStopping(pidOf(it.process)); runCatching { it.process.destroy() } }
+        list.forEach { p ->
+            markStopping(pidOf(p))
             runCatching { p.destroy() }
             if (!p.waitFor(2, TimeUnit.SECONDS)) runCatching { p.destroyForcibly() }
             runCatching { p.inputStream.close() }
             runCatching { p.errorStream.close() }
+            runCatching { p.outputStream.close() }
         }
-        update(engine) { it.copy(running = false, starting = false, detail = if (it.running || it.starting) "Stopped" else it.detail) }
+        killStaleForEngine(engine, engine.defaultSocksPort)
+        update(engine) { it.copy(running = false, starting = false, isPrimaryExit = false, exitIp = "", exitCountry = "",
+            detail = if (it.running || it.starting) "Stopped" else it.detail) }
     }
 
-    suspend fun stopAll() = withContext(Dispatchers.IO) {
-        opMutex.withLock { EngineId.entries.forEach { stopLocked(it) } }
-        Unit
+    private suspend fun awaitServiceStopped(timeoutMs: Long) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (AetherVpnService.instanceAlive && System.currentTimeMillis() < deadline) {
+            delay(100)
+        }
+        delay(150)
     }
 
     private var vpnEngineJob: Job? = null
 
     /**
-     * Starts a REAL Android System VPN immediately, then warms up the selected engine in background.
-     *
-     * Why this was broken before: the old code awaited full HTTPS verification of the native core
-     * (up to 150 seconds of WARP endpoint scanning) BEFORE calling builder.establish(), so Android
-     * never showed a VPN connection or it timed out. Now the TUN interface and hev-socks5-tunnel
-     * start right away; hev-socks5-tunnel forwards to 127.0.0.1:socksPort as soon as the engine's
-     * local SOCKS listener binds (turbo scan).
+     * Starts a REAL Android System VPN immediately and builds the engine (or chain) behind it.
+     * TUN forwards to the final exit engine's SOCKS port. If engine verification fails, VPN TUN is
+     * stopped fail-closed so traffic never silently escapes or hangs on a dead proxy.
      */
     suspend fun startWithSystemVpn(engine: EngineId, options: EngineOptions, dns1: String = "1.1.1.1", dns2: String = "1.0.0.1"): Result<EngineUiState> = withContext(Dispatchers.IO) {
         val prep = android.net.VpnService.prepare(context)
         if (prep != null) return@withContext Result.failure(VpnPermissionRequiredException())
+
+        // Stop previous service instance and wait until its cleanup finished killing child processes.
         AetherVpnService.stopService(context)
-        delay(250)
+        awaitServiceStopped(8000)
+        emergencyStopAllSync()
+
         val port = engine.defaultSocksPort
-
-        vpnEngineJob?.cancel()
-        val deferred = scope.async {
-            runCatching { start(engine, options) }
-        }
-        vpnEngineJob = deferred
-
         AetherVpnService.startService(context, engine.title, "", dns1, dns2, port)
         val vpnState = withTimeoutOrNull(25_000L) {
-            AetherVpnService.state.first { it.connected || it.error != null }
+            AetherVpnService.state.first { (it.connected && it.serverName == engine.title) || it.error != null }
         }
         if (vpnState?.connected != true) {
             AetherVpnService.stopService(context)
-            deferred.cancel()
-            runCatching { stop(engine) }
+            awaitServiceStopped(5000)
+            emergencyStopAllSync()
             return@withContext Result.failure(IllegalStateException(vpnState?.error ?: "Android VPN interface failed to establish"))
         }
 
-        update(engine) { it.copy(detail = "System VPN connected • ${engine.title} tunnel warming up…") }
-        // Background observer updates UI detail once engine finishes end-to-end verification.
-        scope.launch {
-            val res = deferred.await()
-            if (AetherVpnService.state.value.connected) {
-                res.onSuccess { st -> update(engine) { it.copy(detail = "System VPN (TUN) active via ${engine.title} • ${it.socksPort}") } }
-                    .onFailure { e -> log(engine, "VPN is on but ${engine.title} core reported: ${e.message}") }
-            }
+        currentVpnChainMembers = (resolveUnderlays(engine, options) + engine).map { it.key }
+        val res = startInternal(engine, options, keepSystemVpn = true)
+        if (res.isFailure || !res.getOrThrow().running) {
+            val msg = res.exceptionOrNull()?.message ?: "Engine failed to start"
+            log(engine, "System VPN chain failed ($msg); tearing down TUN fail-closed")
+            AetherVpnService.stopService(context)
+            awaitServiceStopped(5000)
+            emergencyStopAllSync()
+            return@withContext Result.failure(IllegalStateException(msg))
         }
-        Result.success(stateOf(engine).copy(running = true, detail = "System VPN (TUN) active via ${engine.title}"))
+        val st = stateOf(engine)
+        update(engine) {
+            it.copy(detail = "System VPN (TUN) active → ${chainLabel(options, engine)} • SOCKS 127.0.0.1:$port", isPrimaryExit = true)
+        }
+        Result.success(stateOf(engine).copy(running = true, socksPort = port))
+    }
+
+    private fun chainLabel(options: EngineOptions, exit: EngineId): String {
+        val under = resolveUnderlays(exit, options)
+        return (under + exit).joinToString(" → ") { it.title }
     }
 
     suspend fun stopSystemVpn(engine: EngineId): Result<Unit> {
-        AetherVpnService.stopService(context)
         vpnEngineJob?.cancel()
         vpnEngineJob = null
-        return stop(engine)
+        AetherVpnService.stopService(context)
+        emergencyStopAllSync()
+        awaitServiceStopped(8000)
+        return Result.success(Unit)
     }
 }

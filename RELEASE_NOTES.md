@@ -1,47 +1,34 @@
-# AETHER AI Control Center v1.1.0 — Jelly VPN, Real-IP Globe, Qwen/Unsloth GGUF & JEV Decisions
+# AETHER AI Control Center v1.2.0
 
-## ⬇️ Which APK should I install?
-- **Most phones (Android ARM64, 2018+):** `Aether-v1.1.0-arm64-v8a.apk` (~smallest size)
-- **Universal (any device, includes all CPU architectures):** `Aether-Universal-v1.1.0.apk`
-- **Older 32-bit ARM phones:** `Aether-v1.1.0-armeabi-v7a.apk`
+Major VPN engine, protocol-mixing, IP-change verification, and disconnect lifecycle update — integrating protocols and cores from **QW-Aether**, **pni-vpn (PNIFOX)**, and **MSN-GUARD** without removing any existing features.
 
-> **Signing key note:** v1.0.5 was built with a one-off release key that is not stored in the repository, so Android cannot install v1.1.0 over v1.0.5 in place. **Uninstall v1.0.5 first** (export/back up anything you need inside the app first), then install v1.1.0. Future releases use a consistent release key.
+## New VPN Protocols & Cores (all existing engines kept)
+- **Tor 0.4.9 + Lyrebird** (from pni-vpn / MSN-GUARD): Obfs4 bridges, Meek CDN, Snowflake, custom bridge lines, and `Socks5Proxy` / `TOR_PT_PROXY` chaining. SOCKS5 on `127.0.0.1:18315`.
+- **sing-box Multi-Protocol + Outline Anti-DPI** (from pni-vpn): Hysteria2, TUIC v5, AnyTLS, VLESS (incl. Reality), Trojan, VMess, Shadowsocks, SSH, WireGuard endpoints, and multi-link `urltest` pools (`urltest` outbound pool). Outline mobileproxy mode supports `split` / `tlsfrag` specs. SOCKS5 on `127.0.0.1:18316`.
+- **AnyTLS dedicated engine** (MSN-GUARD + pni-vpn): `anytls://` link or host/password entry over sing-box `anytls` outbound. SOCKS5 on `127.0.0.1:18317`.
+- **PNIFOX Core** (from pni-vpn): native Go Cloudflare MASQUE (HTTP/3 with H2 fallback, STUN preamble), MiM double-hop, and embedded Psiphon foreign-IP exit with country selection. SOCKS5 on `127.0.0.1:18318`.
+- **Opera VPN** (from pni-vpn): Surfeasy exit with region selection (EU / AM / AS / SE) and local HTTP→SOCKS5 bridge on `127.0.0.1:18319`.
 
-## ✅ What changed in v1.1.0
+All new native binaries are downloaded from official upstream release APKs with SHA-256 checksum verification for `arm64-v8a`, `armeabi-v7a`, and `x86_64` (`scripts/fetch-native-deps.sh`).
 
-### 1. VPN works like a real VPN — simple front power button
-- **System VPN is now the default.** You stay in System VPN mode until you explicitly choose **Proxy Only**.
-- New **front-and-center jelly-physics power button** right at the top of the VPN screen — one tap to start/stop.
-- **Root-cause fix:** previously Aether System VPN waited for the native WARP core to finish a slow `balanced` endpoint scan AND pass full HTTPS verification (up to 150s) *before* creating Android's TUN interface — so VPN appeared to never start. Now Android's `VpnService` TUN interface and `hev-socks5-tunnel` start **immediately**, while Aether (`--scan turbo`) warms up in the background and traffic flows as soon as local SOCKS is ready.
-- Notification channel creation and duplicate-connect guards added to `AetherVpnService`.
+## Fixed: Protocol Mixing (Aether + Psiphon + all engines)
+- Mixing now works in **both directions and for all 9 engines** via per-engine underlay chips and legacy `chainUpstream` links:
+  - Psiphon over underlay uses `UpstreamProxyURL` + `LimitTunnelProtocols` with TCP-only Psiphon protocols (QUIC/inproxy excluded because Psiphon disallows them with upstream proxies).
+  - Aether uses native `--upstream socks5://127.0.0.1:<port>`. Selecting "via Psiphon" automatically starts Psiphon first if not running, then chains Aether through it.
+  - Tor uses `Socks5Proxy` (direct) or managed `TOR_PT_PROXY` for Lyrebird bridges (never both together).
+  - SHARD/Xray uses `proxySettings.tag` chaining; sing-box/AnyTLS/WireGuard use `detour: chain-upstream`; PNIFOX Core uses `-upstream-socks`; Opera uses `-proxy` and `-api-proxy`.
+- Chain hops start sequentially bottom-up; each hop is verified through its own SOCKS5 port, and the exit engine is marked `isPrimaryExit` so TUN and app proxy point to the final exit.
 
-### 2. Whalepunk / Dishonored cyberpunk globe with REAL IP location fix
-- **Root-cause fix:** land dots were generated on a different sphere coordinate convention than the IP marker (`lon = atan2(zz, xx)` vs `sin(lon)` projection, plus flipped Y sign = 90° longitude rotation + inverted latitude), and centering pitch used `+latitude` instead of `-latitude`. Continents and your IP marker never lined up.
-- Land dots, graticule and IP marker now share **one exact `projectLatLon` projection**, and centering puts the true IP latitude/longitude dead-center.
-- Extra real geolocation providers (`ipwho.is` → `ipapi.co` → Cloudflare trace) with live **IP Check** button and flag/country/city/ISP readout.
+## Fixed: Real IP Change & Verification
+- Root cause: the app excluded itself from TUN (`addDisallowedApplication`) and the IP checker used generic `proxyProvider()` while labeling results "System VPN (TUN)", so checks often went direct.
+- IP check now explicitly dials through the active exit engine's SOCKS5 proxy (`checkWithProxy`) with no-cache headers, compares egress against direct pre-connect IP, and never labels a direct connection as tunneled.
+- Fixed invalid Psiphon `LimitTunnelProtocols` entries (`FRONTED-MEEK-CDN-*`) that filtered out all servers and prevented Psiphon tunnels from establishing.
 
-### 3. Large GGUF / Qwen / Unsloth support + tiny default model
-- **Streaming 64-bit GGUF parser:** replaces the old 64 MB mmap window — handles >4 GB and multi-GB metadata files (huge 150k+ tokenizer vocabularies) with constant memory and zero giant byte-array allocations.
-- **Multi-shard Unsloth / Qwen support:** `*-00001-of-0000N.gguf` naming recognized; **Import All Shards** multi-file picker, shard directory layout preserved, automatic shard-1 resolution and missing-shard validation before loading.
-- **Qwen-friendly runtime:** `use_mmap = true`, Flash Attention AUTO, **Q8_0 quantized KV cache for contexts ≥ 8192** (cuts KV RAM roughly in half), `n_ubatch = 256` (lower compute-buffer RAM), and `use_jinja = true` chat templates for modern Qwen3 / Unsloth / SmolLM2 templates.
-- **Native crash hardening:** all JNI entry points wrapped in C++ exception guards, safe idempotent unload/reload (fixes null-context `llama_memory_clear` crash and context leak on re-prepare), coroutine cancellation flags.
-- **Default tiny model:** one-tap **Install Tiny Default** (`SmolLM2-135M-Instruct Q4_K_M`, ~100 MB) plus Qwen2.5 presets, **Download from URL** (with mirror fallback) and your own GGUF import. Nothing is forced — you can still import any of your own `.gguf` files.
+## Fixed: Clean VPN & Engine Disconnect
+- Stopping the VPN previously closed only TUN while Psiphon/Aether/Lantern/SHARD processes and app proxy ports stayed alive.
+- `AetherVpnService` (revoke, Stop All, task removal, `onDestroy`) and `MultiEngineManager` now share one singleton and synchronously terminate all child engine processes, pluggable-transport sessions, and helper bridges, close TUN, reset proxy state, and clear manual app proxy settings.
+- Stop/Disconnect is non-blocking and cancels in-flight tunnel scans immediately (generation counter), so Stop works even while a protocol is still searching.
 
-### 4. JEV Decision Model for comment & request processing
-- New **Decision Model engine (`DecisionEngine`)** inspired by JEV / constrained-logit decision heads: scores allowed labels over next-token logits on your local GGUF model (temperature 0 argmax + softmax confidence), with `decision_head.json` support (`labels`, `bias`, `instruction`).
-- Task presets: **Comment/Request/Spam/Question**, **Moderation**, **Priority**, **Routing**, **Sentiment**.
-- Wired into **bot incoming queue triage**: spam is auto-skipped at high confidence; requests and questions get priority boost and tailored reply instructions. Toggle on/off and test live in **AI Studio → JEV Decision Model** card.
-
-### 5. Web search & browser fixes
-- **Root-cause fix:** DuckDuckGo HTML returns HTTP 202 bot challenges (0 results) and Bing's desktop markup broke `li.b_algo`.
-- New multi-provider search: DDG (when it works) + parallel **Bing RSS** (clean XML direct URLs), **Bing HTML** (broad selectors + redirect decode), **Brave Search** (with `/go/` URL resolution) and **Wikipedia OpenSearch** — deduplicated and verified to return real `http(s)` links.
-- **In-app WebView browser:** standard Chrome User-Agent (default `; wv)` WebView UA was getting blocked by search engines), `onRenderProcessGone` guard (prevents whole-app crash if WebView renderer is OOM-killed while a big GGUF model is loaded), and browser text searches now go to Bing.
-
-### 6. Jelly physics on buttons + glass with jelly physics + 16 themes
-- **Jelly-physics press feedback** on `PrimaryButton`, `SecondaryButton`, `DangerButton`, `IconButton` and text action buttons (volume-conserving scale bounce + shear wobble springs), plus a big spring-physics VPN power button.
-- New **Jelly Glass** style (default): liquid glass refraction + elastic canvas scale stretch/squash on press.
-- **16-preset Theme Gallery** in Settings (Jelly Cyber, Dishonored Whalepunk, Cyberpunk 2077 Neon, Synthwave Miami, Midnight Violet, Jelly Candy, Ocean Glass, Matrix Emerald, Sunset Amber, Sakura Rose, Crimson Noir, Royal Obsidian Gold, Pure OLED Black, Bioluminescent Forest, Arctic Frost, Peach Daybreak).
-
-### 7. Build & startup crash fixes
-- Fixed `gradlew` broken in a previous commit (`java -jar` on non-executable wrapper jar → restored `GradleWrapperMain` invocation).
-- Full unit test suite + native llama.cpp compilation verified, and app emulated on an Android 14 emulator before release.
+## Testing
+- Added JVM unit tests for link parsing, sing-box outbound/detour/urltest JSON, Tor torrc/PT config, and Psiphon upstream config.
+- Added Android instrumentation tests for bundled core presence, process cleanup after stop, chain mixing cleanup, System VPN lifecycle, and VPN Front UI tab navigation.

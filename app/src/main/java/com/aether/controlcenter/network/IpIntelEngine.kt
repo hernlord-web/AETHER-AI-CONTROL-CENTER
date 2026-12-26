@@ -39,20 +39,23 @@ class IpIntelEngine(private val proxyProvider: () -> Proxy? = { null }) {
     val info: StateFlow<IpCountryInfo> = _info.asStateFlow()
     private var lastFetchAt = 0L
 
-    suspend fun check(force: Boolean = false, routeLabel: String = "Direct"): Result<IpCountryInfo> = withContext(Dispatchers.IO) {
+    suspend fun check(force: Boolean = false, routeLabel: String = "Direct"): Result<IpCountryInfo> =
+        checkWithProxy(proxyProvider(), force, routeLabel, explicitProxy = proxyProvider() != null)
+
+    /** Explicitly checks exit IP through the given Proxy (e.g. engine SOCKS port) — never falls back to direct silently. */
+    suspend fun checkWithProxy(proxy: Proxy?, force: Boolean = false, routeLabel: String = "Direct", explicitProxy: Boolean = proxy != null): Result<IpCountryInfo> = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
-        if (!force && _info.value.checkedAt > 0L && now - _info.value.checkedAt < 60_000L && _info.value.routeLabel == routeLabel) {
+        if (!force && _info.value.checkedAt > 0L && now - _info.value.checkedAt < 60_000L && _info.value.routeLabel == routeLabel && _info.value.tunneled == (proxy != null || explicitProxy)) {
             return@withContext Result.success(_info.value.copy(cached = true))
         }
-        val proxy = proxyProvider()
-        val client = HttpClients.proxiedBuilder(proxy, 8, 10).callTimeout(14, java.util.concurrent.TimeUnit.SECONDS).build()
+        val client = HttpClients.proxiedBuilder(proxy, 8, 12).callTimeout(18, java.util.concurrent.TimeUnit.SECONDS).build()
         val ua = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36"
-        val tunneled = proxy != null || routeLabel != "Direct"
+        val tunneled = proxy != null || explicitProxy
         var lastErr: String? = null
 
         // 1. ipwho.is (HTTPS, rich country/city/lat/lon/ISP)
         runCatching {
-            val r = client.newCall(Request.Builder().url("https://ipwho.is/").header("User-Agent", ua).build()).awaitResponse()
+            val r = client.newCall(Request.Builder().url("https://ipwho.is/?t=$now").header("User-Agent", ua).header("Cache-Control", "no-cache").build()).awaitResponse()
             r.use { resp ->
                 if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
                 val root = appJson.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
@@ -79,7 +82,7 @@ class IpIntelEngine(private val proxyProvider: () -> Proxy? = { null }) {
 
         // 2. ipapi.co JSON fallback (real city + lat/lon)
         runCatching {
-            val r = client.newCall(Request.Builder().url("https://ipapi.co/json/").header("User-Agent", ua).header("Accept", "application/json").build()).awaitResponse()
+            val r = client.newCall(Request.Builder().url("https://ipapi.co/json/?t=$now").header("User-Agent", ua).header("Cache-Control", "no-cache").header("Accept", "application/json").build()).awaitResponse()
             r.use { resp ->
                 if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
                 val root = appJson.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
@@ -104,7 +107,7 @@ class IpIntelEngine(private val proxyProvider: () -> Proxy? = { null }) {
 
         // 3. Cloudflare trace + country centroid fallback
         runCatching {
-            val r = client.newCall(Request.Builder().url("https://www.cloudflare.com/cdn-cgi/trace").header("User-Agent", ua).build()).awaitResponse()
+            val r = client.newCall(Request.Builder().url("https://www.cloudflare.com/cdn-cgi/trace?nocache=$now").header("User-Agent", ua).header("Cache-Control", "no-cache").build()).awaitResponse()
             r.use { resp ->
                 if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
                 val txt = resp.body?.string().orEmpty()
@@ -126,10 +129,13 @@ class IpIntelEngine(private val proxyProvider: () -> Proxy? = { null }) {
         Result.failure(IllegalStateException(err))
     }
 
-    fun checkThroughSocks(port: Int, routeLabel: String): Result<IpCountryInfo> = kotlinx.coroutines.runBlocking {
+    suspend fun checkThroughSocksSuspend(port: Int, routeLabel: String): Result<IpCountryInfo> {
         val explicit = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))
-        val temp = IpIntelEngine { explicit }
-        temp.check(force = true, routeLabel = routeLabel).also { _info.value = temp.info.value }
+        return checkWithProxy(explicit, force = true, routeLabel = routeLabel, explicitProxy = true)
+    }
+
+    fun checkThroughSocks(port: Int, routeLabel: String): Result<IpCountryInfo> = kotlinx.coroutines.runBlocking {
+        checkThroughSocksSuspend(port, routeLabel)
     }
 
     companion object {

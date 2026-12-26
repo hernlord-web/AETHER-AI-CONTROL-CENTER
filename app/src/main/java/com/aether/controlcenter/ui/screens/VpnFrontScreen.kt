@@ -204,12 +204,15 @@ fun VpnFrontScreen(vm: VpnFrontViewModel, onNavigate: (String) -> Unit = {}) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                     Column {
                         Text("VPN FRONT CONSOLE", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
-                        Text("Local SOCKS5 ports → Aether :18311 • Psiphon :18312 • SHARD :18313 • Lantern :18314", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("SOCKS5: Aether :18311 • Psiphon :18312 • SHARD :18313 • Lantern :18314 • Tor :18315 • sing-box :18316 • AnyTLS :18317 • PNIFOX :18318 • Opera :18319", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     StatusBadge(
                         if (vpnState.connected) "SYSTEM VPN ON" else if (engineStates.values.any { it.running }) "PROXY ACTIVE" else "OFF",
                         if (vpnState.connected) ext.success else if (engineStates.values.any { it.running }) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                }
+                if (vpnState.connected || engineStates.values.any { it.running || it.starting }) {
+                    DangerButton(action(BC.vpnFrontStop.forItem("vpn_console_stop_all")) { vm.stopAllAndVpn() }, textOverride = "Disconnect & Stop All Engines")
                 }
                 if (vpnState.uploadBps > 0 || vpnState.downloadBps > 0) {
                     Text("TUN throughput ↑ ${vpnState.uploadBps / 1024} KB/s  ↓ ${vpnState.downloadBps / 1024} KB/s", style = MaterialTheme.typography.labelSmall, color = ext.success)
@@ -226,7 +229,7 @@ fun VpnFrontScreen(vm: VpnFrontViewModel, onNavigate: (String) -> Unit = {}) {
 
         // Engine selector tabs — Aether FIRST and default
         item {
-            val tabs = listOf("Aether (Front)", "SHARD Pool", "Psiphon", "Lantern")
+            val tabs = listOf("Aether (Front)", "SHARD Pool", "Psiphon", "Lantern", "Tor", "sing-box", "AnyTLS", "PNIFOX Core", "Opera VPN")
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 tabs.forEachIndexed { i, t ->
                     FilterChip(
@@ -240,7 +243,8 @@ fun VpnFrontScreen(vm: VpnFrontViewModel, onNavigate: (String) -> Unit = {}) {
         }
 
         item {
-            val engine = listOf(EngineId.AETHER, EngineId.SHARD, EngineId.PSIPHON, EngineId.LANTERN)[selectedTab]
+            val tabEngines = listOf(EngineId.AETHER, EngineId.SHARD, EngineId.PSIPHON, EngineId.LANTERN, EngineId.TOR, EngineId.SINGBOX, EngineId.ANYTLS, EngineId.PNIFOX_CORE, EngineId.OPERA_VPN)
+            val engine = tabEngines[selectedTab.coerceIn(0, tabEngines.lastIndex)]
             val st = engineStates[engine.key] ?: EngineUiState(engine.key, socksPort = engine.defaultSocksPort)
             val opt = options[engine] ?: EngineOptions()
             val isBusy = busyEngine == engine.key || st.starting || vpnState.connecting
@@ -251,6 +255,11 @@ fun VpnFrontScreen(vm: VpnFrontViewModel, onNavigate: (String) -> Unit = {}) {
                     EngineId.SHARD -> "SHARD Pool • Xray fm/cs/fp Node Pool"
                     EngineId.PSIPHON -> "Psiphon Tunnel Core • CDN / Direct / Region"
                     EngineId.LANTERN -> "Lantern Radiance • Go Circumvention Core"
+                    EngineId.TOR -> "Tor Network • Obfs4 / Meek / Snowflake Bridges"
+                    EngineId.SINGBOX -> "sing-box Multi-Protocol • Hysteria2 / TUIC / VLESS / Outline"
+                    EngineId.ANYTLS -> "AnyTLS Protocol • sing-box Core"
+                    EngineId.PNIFOX_CORE -> "PNIFOX Core • Native MASQUE / MiM / Foreign-IP"
+                    EngineId.OPERA_VPN -> "Opera VPN • Surfeasy Exit (EU / AM / AS)"
                 },
                 headerTrailing = { StatusBadge(if (st.running) "CONNECTED" else if (st.starting || isBusy) "STARTING" else if (st.error != null) "ERROR" else "STOPPED", statusColor(if (st.running) "CONNECTED" else if (st.starting) "STARTING" else if (st.error != null) "ERROR" else "IDLE")) }
             ) {
@@ -298,8 +307,114 @@ fun VpnFrontScreen(vm: VpnFrontViewModel, onNavigate: (String) -> Unit = {}) {
                             FilterChip(selected = opt.psiphonShape == k, onClick = { vm.updateOptions(engine) { o -> o.copy(psiphonShape = k) } }, label = { Text(label) })
                         }
                     }
-                } else {
-                    Text("Lantern radiance runs its own local SOCKS5/HTTP proxy on 127.0.0.1:18314 and finds circumvention peers automatically.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } else if (engine == EngineId.LANTERN) {
+                    Text("Lantern radiance runs its own local SOCKS5 proxy on 127.0.0.1:18314 and finds circumvention peers automatically. It can also serve as an underlay for other engines.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } else if (engine == EngineId.TOR) {
+                    Text("Transport mode", style = MaterialTheme.typography.labelMedium)
+                    val torModes = listOf("obfs4" to "Obfs4 Bridges", "direct" to "Direct Tor", "meek" to "Meek CDN", "snowflake" to "Snowflake", "custom" to "Custom Bridges")
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        torModes.forEach { (k, label) ->
+                            FilterChip(selected = opt.torMode == k, onClick = { vm.updateOptions(engine) { o -> o.copy(torMode = k) } }, label = { Text(label) })
+                        }
+                    }
+                    if (opt.torMode == "custom") {
+                        var bridgesInput by remember { mutableStateOf(opt.torCustomBridges) }
+                        OutlinedTextField(
+                            value = bridgesInput,
+                            onValueChange = { bridgesInput = it; vm.updateOptions(engine) { o -> o.copy(torCustomBridges = it) } },
+                            label = { Text("Custom obfs4 / snowflake / webtunnel bridge lines") },
+                            minLines = 2, maxLines = 5,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                } else if (engine == EngineId.SINGBOX) {
+                    Text("Core mode", style = MaterialTheme.typography.labelMedium)
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("auto" to "Auto (link)", "outline" to "Outline Anti-DPI").forEach { (k, label) ->
+                            FilterChip(selected = opt.singBoxProtocol == k, onClick = { vm.updateOptions(engine) { o -> o.copy(singBoxProtocol = k) } }, label = { Text(label) })
+                        }
+                    }
+                    if (opt.singBoxProtocol == "outline") {
+                        var oTransport by remember { mutableStateOf(opt.outlineTransport) }
+                        OutlinedTextField(
+                            value = oTransport,
+                            onValueChange = { oTransport = it; vm.updateOptions(engine) { o -> o.copy(outlineTransport = it) } },
+                            label = { Text("Outline transport spec (e.g. split:3|tlsfrag:5 or ss://…)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    } else {
+                        var sbLinks by remember { mutableStateOf(opt.singBoxLinks) }
+                        OutlinedTextField(
+                            value = sbLinks,
+                            onValueChange = { sbLinks = it; vm.updateOptions(engine) { o -> o.copy(singBoxLinks = it) } },
+                            label = { Text("Paste hysteria2://, tuic://, anytls://, vless://, trojan://, vmess://, ss://, ssh://, wireguard:// or sing-box JSON (multiple lines = auto pool)") },
+                            minLines = 3, maxLines = 6,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                } else if (engine == EngineId.ANYTLS) {
+                    var anyLinks by remember { mutableStateOf(opt.singBoxLinks) }
+                    OutlinedTextField(
+                        value = anyLinks,
+                        onValueChange = { anyLinks = it; vm.updateOptions(engine) { o -> o.copy(singBoxLinks = it) } },
+                        label = { Text("anytls://password@server:port?sni=… (or paste below host + password)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    var anyServer by remember { mutableStateOf(opt.peer) }
+                    var anyPass by remember { mutableStateOf(opt.password) }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(value = anyServer, onValueChange = { anyServer = it; vm.updateOptions(engine) { o -> o.copy(peer = it) } }, label = { Text("Host:port (optional)") }, singleLine = true, modifier = Modifier.weight(1f))
+                        OutlinedTextField(value = anyPass, onValueChange = { anyPass = it; vm.updateOptions(engine) { o -> o.copy(password = it) } }, label = { Text("Password") }, singleLine = true, modifier = Modifier.weight(1f))
+                    }
+                } else if (engine == EngineId.PNIFOX_CORE) {
+                    Text("Tunnel mode (pnifox-core Go engine)", style = MaterialTheme.typography.labelMedium)
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("native_masque" to "MASQUE H3/H2", "mim" to "MiM Double-Hop", "foreign_ip" to "Foreign IP (Psiphon)").forEach { (k, label) ->
+                            FilterChip(selected = opt.pnifoxMode == k, onClick = { vm.updateOptions(engine) { o -> o.copy(pnifoxMode = k) } }, label = { Text(label) })
+                        }
+                    }
+                    if (opt.pnifoxMode == "foreign_ip") {
+                        val pRegions = listOf("" to "Auto", "US" to "US", "DE" to "DE", "NL" to "NL", "GB" to "UK", "FR" to "FR", "CA" to "CA", "SG" to "SG")
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            pRegions.forEach { (k, label) ->
+                                FilterChip(selected = opt.region == k, onClick = { vm.updateOptions(engine) { o -> o.copy(region = k) } }, label = { Text(label) })
+                            }
+                        }
+                    }
+                } else if (engine == EngineId.OPERA_VPN) {
+                    Text("Opera VPN region (Surfeasy location)", style = MaterialTheme.typography.labelMedium)
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("EU" to "Europe (EU)", "AM" to "Americas", "AS" to "Asia", "SE" to "Sweden").forEach { (k, label) ->
+                            FilterChip(selected = opt.region == k || (opt.region.isBlank() && k == "EU"), onClick = { vm.updateOptions(engine) { o -> o.copy(region = k) } }, label = { Text(label) })
+                        }
+                    }
+                    Text("Opera exposes HTTP CONNECT locally and is auto-bridged to SOCKS5 on 127.0.0.1:18319 for System VPN and mixing.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+
+                // Mix / chain underlays: works with all protocols and all buttons below.
+                Text("Mix Protocols (Chain Underlays)", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                Text("Select other engines to run UNDER ${engine.title}. ${engine.title} is the final exit (its IP is shown); each underlay carries the next hop's traffic. Leave all off for standalone.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                FlowRowCompact {
+                    EngineId.entries.filter { it != engine }.forEach { u ->
+                        val selected = opt.chainUnderlays.contains(u.key)
+                        FilterChip(
+                            selected = selected,
+                            onClick = {
+                                vm.updateOptions(engine) { o ->
+                                    val next = if (selected) o.chainUnderlays - u.key else o.chainUnderlays + u.key
+                                    o.copy(chainUnderlays = next)
+                                }
+                            },
+                            label = { Text(u.title) },
+                            modifier = Modifier.testTag("mix_underlay_${engine.name}_${u.name}")
+                        )
+                    }
+                }
+                if (opt.chainUnderlays.isNotEmpty()) {
+                    val underTitles = opt.chainUnderlays.mapNotNull { EngineId.fromKey(it)?.title }
+                    Text("Chain path: You → ${(underTitles + engine.title).joinToString(" → ")} → Internet (exit IP = ${engine.title})", style = MaterialTheme.typography.labelMedium, color = ext.success)
                 }
 
                 if (st.detail.isNotBlank() || st.error != null) {
@@ -312,7 +427,7 @@ fun VpnFrontScreen(vm: VpnFrontViewModel, onNavigate: (String) -> Unit = {}) {
                 FlowRowCompact {
                     PrimaryButton(action(BC.vpnFrontConnectVpn.forItem(engine.key), loading = isBusy) { vm.setConnectionMode("VPN"); vm.setSelectedEngine(engine); vm.connectVpn(engine) }, textOverride = "System VPN")
                     SecondaryButton(action(BC.vpnFrontConnectProxy.forItem(engine.key), enabled = !isBusy, loading = isBusy) { vm.setConnectionMode("PROXY"); vm.setSelectedEngine(engine); vm.connectProxy(engine) }, textOverride = "Proxy Only")
-                    DangerButton(action(BC.vpnFrontStop.forItem(engine.key), enabled = st.running || st.starting || vpnState.connected) { vm.stopEngine(engine) }, textOverride = "Stop")
+                    DangerButton(action(BC.vpnFrontStop.forItem(engine.key), enabled = true) { vm.stopEngine(engine) }, textOverride = "Stop All")
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     TextButton(onClick = { showLogs = !showLogs }, modifier = Modifier.testTag("btn_engine_logs_toggle")) { Text(if (showLogs) "Hide Core Logs" else "Show Core Logs (${st.logs.size})") }

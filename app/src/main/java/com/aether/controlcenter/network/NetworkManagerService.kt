@@ -90,7 +90,7 @@ class NetworkManagerService(
     private val zeroTrust: ZeroTrust,
     private val notifications: NotificationCenter,
     val xrayProcess: XrayProcessManager,
-    val multiEngine: MultiEngineManager = MultiEngineManager(context)
+    val multiEngine: MultiEngineManager = MultiEngineManager.getInstance(context)
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -122,6 +122,7 @@ class NetworkManagerService(
     val events: Flow<List<NetworkEventEntity>> = db.networkDao().observeNetworkEvents()
 
     init {
+        multiEngine.onAllStopped = { _appProxyHostPort.value = null }
         val list = listOf(
             XrayAppProxyProvider(),
             AetherSystemVpnProvider(),
@@ -131,7 +132,12 @@ class NetworkManagerService(
             EngineProvider(EngineId.AETHER, "aether_core", "Aether Engine (WARP MASQUE/WG)"),
             EngineProvider(EngineId.PSIPHON, "psiphon", "Psiphon"),
             EngineProvider(EngineId.LANTERN, "lantern", "Lantern"),
-            EngineProvider(EngineId.SHARD, "shard", "SHARD Node Pool")
+            EngineProvider(EngineId.SHARD, "shard", "SHARD Node Pool"),
+            EngineProvider(EngineId.TOR, "tor", "Tor Network (Obfs4 / Meek)"),
+            EngineProvider(EngineId.SINGBOX, "singbox", "sing-box Multi-Protocol"),
+            EngineProvider(EngineId.ANYTLS, "anytls", "AnyTLS"),
+            EngineProvider(EngineId.PNIFOX_CORE, "pnifox_core", "PNIFOX Core (MASQUE/MiM)"),
+            EngineProvider(EngineId.OPERA_VPN, "opera_vpn", "Opera VPN")
         )
         providers = list
         list.forEach { providerMap[it.id] = it }
@@ -345,7 +351,9 @@ class NetworkManagerService(
 
         override suspend fun disconnect(): Result<ProviderStatus> {
             AetherVpnService.stopService(context)
+            multiEngine.emergencyStopAllSync()
             xrayProcess.stop()
+            setManualAppProxyHostPort(null)
             return Result.success(ProviderStatus(id, ProviderConnectionState.DISCONNECTED, mode, "VPN stopped"))
         }
 

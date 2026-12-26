@@ -19,3 +19,8 @@ app/src/main/jniLibs/*/libxray.so
 
 # Restored by scripts/fetch-native-deps.sh (SHA-256 verified) or `gradle wrapper`
 /gradle/wrapper/gradle-wrapper.jar
+app/src/main/jniLibs/*/libtor.so
+app/src/main/jniLibs/*/liblyrebird.so
+app/src/main/jniLibs/*/libpnisingbox.so
+app/src/main/jniLibs/*/libpnifoxcore.so
+app/src/main/jniLibs/*/liboperaproxy.so

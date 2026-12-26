@@ -45,3 +45,10 @@ To rebuild Lantern from Go source instead: clone `getlantern/lantern` (`radiance
 - `ActiveDiscoveryEngine` — GGUF (or API) LLM-planned active search for free OpenAI-compatible AI APIs, gated by explicit user permissions.
 - `CacheEngine` — bounded RAM LRU + disk TTL cache (Clear Engine Cache in Settings / Admin).
 - Liquid Glass material (`ui/theme/LiquidGlass.kt`) — AGSL SDF rim refraction & spectral dispersion and analytical spring press-stretch/pull physics inspired by moerat.dev/liquid-glass. Settings → Theme Studio toggle & styles.
+
+## Additional cores in v1.2.0 (pni-vpn and MSN-GUARD)
+
+- **Tor (`libtor.so`) and Lyrebird (`liblyrebird.so`)**: extracted from official `hiddenpni-maker/pni-vpn` release `v3.3.3` APKs (`pnifox-arm64-v8a.apk`, `pnifox-armeabi-v7a.apk`, `pnifox-x86_64.apk`, SHA-256 verified against upstream `SHA256SUMS.txt`). Bridge lines and managed-PT launch contract from `mbm110/MSN-GUARD` (`TorManager.kt`, `TorBridges.kt`).
+- **sing-box wrapper (`libpnisingbox.so`)**: from `pnifox` `v3.3.3`. Supports `-mode singbox -config <file>` (sing-box with Hysteria2, TUIC, AnyTLS, VLESS, Trojan, VMess, Shadowsocks, SSH, WireGuard endpoints, urltest) and `-mode outline -listen ... -transport ...` (Outline SDK mobileproxy TCP split / TLS fragmentation).
+- **PNIFOX Core (`libpnifoxcore.so`)**: from `pnifox` `v3.3.3`. Native Go Cloudflare MASQUE (HTTP/3 with HTTP/2 fallback), STUN preamble, MiM double-hop, and embedded Psiphon-over-MASQUE foreign-IP exit. Flags verified on Android emulator via `-h`.
+- **Opera VPN (`liboperaproxy.so`)**: from `pnifox` `v3.3.3`. Surfeasy HTTP CONNECT proxy with `-country`, `-proxy` and `-api-proxy` upstream flags. Flags verified on Android emulator via `-h`.

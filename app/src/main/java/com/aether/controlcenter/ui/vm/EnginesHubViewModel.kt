@@ -27,6 +27,11 @@ class EnginesHubViewModel(graph: AppGraph) : BaseVm(graph) {
     val shardEngine = ShardPoolEngine(graph.multiEngine)
     val psiphonEngine = PsiphonTunnelEngine(graph.multiEngine)
     val lanternEngine = LanternTunnelEngine(graph.multiEngine)
+    val torEngine = TorNetworkEngine(graph.multiEngine)
+    val singBoxEngine = SingBoxMultiEngine(graph.multiEngine)
+    val anyTlsEngine = AnyTlsTunnelEngine(graph.multiEngine)
+    val pnifoxCoreEngine = PnifoxCoreEngine(graph.multiEngine)
+    val operaVpnEngine = OperaVpnEngine(graph.multiEngine)
     val vpnTunEngine = SystemVpnTunEngine(graph.multiEngine)
     val proxyParseEngine = ProxyLinkParseEngine()
     val tgLinkEngine = TelegramProxyLinkEngine()
@@ -35,7 +40,7 @@ class EnginesHubViewModel(graph: AppGraph) : BaseVm(graph) {
     val loopbackBridgeEngine = LoopbackBridgeEngine(graph.proxyEngine)
     val webViewProxyEngine = WebViewProxyEngine()
     val appTotalProxyEngine = AppTotalProxyEngine(graph.proxyEngine)
-    val countryIpEngine = CountryIpCheckEngine(graph.ipIntel)
+    val countryIpEngine = CountryIpCheckEngine(graph.ipIntel, graph.multiEngine)
     val globeMathEngine = GlobeGeoMathEngine()
     val vpnHealthEngine = VpnCoreHealthEngine(context)
 
@@ -83,8 +88,13 @@ class EnginesHubViewModel(graph: AppGraph) : BaseVm(graph) {
         HubEngineEntry("shard", "ShardPoolEngine", "VPN & IP", "SHARD Xray pool with fm/cs/fp node parameters and TCP racing", "vpn_front", "Binary Check") { if (aetherStateRunning(EngineId.SHARD.key)) "RUNNING" else "Stopped (ready)" },
         HubEngineEntry("psiphon", "PsiphonTunnelEngine", "VPN & IP", "Psiphon tunnel core with region, CDN and direct modes", "vpn_front", "Binary Check") { if (aetherStateRunning(EngineId.PSIPHON.key)) "RUNNING" else "Stopped (ready)" },
         HubEngineEntry("lantern", "LanternTunnelEngine", "VPN & IP", "Lantern radiance Go circumvention core with local SOCKS/HTTP", "vpn_front", "Binary Check") { if (aetherStateRunning(EngineId.LANTERN.key)) "RUNNING" else "Stopped (ready)" },
+        HubEngineEntry("tor", "TorNetworkEngine", "VPN & IP", "Tor 0.4.9 + Lyrebird Obfs4/Meek/Snowflake bridges with PT proxy chaining", "vpn_front", "Binary Check") { if (aetherStateRunning(EngineId.TOR.key)) "RUNNING" else "Stopped (ready)" },
+        HubEngineEntry("singbox", "SingBoxMultiEngine", "VPN & IP", "sing-box multi-protocol (Hysteria2/TUIC/AnyTLS/VLESS/Trojan/VMess/SS/SSH/WG) + Outline anti-DPI", "vpn_front", "Binary Check") { if (aetherStateRunning(EngineId.SINGBOX.key)) "RUNNING" else "Stopped (ready)" },
+        HubEngineEntry("anytls", "AnyTlsTunnelEngine", "VPN & IP", "Dedicated AnyTLS profile engine over sing-box core with detour chaining", "vpn_front", "Binary Check") { if (aetherStateRunning(EngineId.ANYTLS.key)) "RUNNING" else "Stopped (ready)" },
+        HubEngineEntry("pnifox_core", "PnifoxCoreEngine", "VPN & IP", "Native Go MASQUE H3/H2, MiM double-hop and embedded Psiphon foreign-IP exit", "vpn_front", "Binary Check") { if (aetherStateRunning(EngineId.PNIFOX_CORE.key)) "RUNNING" else "Stopped (ready)" },
+        HubEngineEntry("opera_vpn", "OperaVpnEngine", "VPN & IP", "Opera VPN Surfeasy exit with local SOCKS5 bridge and upstream -proxy chaining", "vpn_front", "Binary Check") { if (aetherStateRunning(EngineId.OPERA_VPN.key)) "RUNNING" else "Stopped (ready)" },
         HubEngineEntry("vpn_tun", "SystemVpnTunEngine", "VPN & IP", "Whole-device TUN VPN service control and throughput state", "network", "TUN Status") { if (vpnTunEngine.vpnState.value.connected) "TUN CONNECTED" else "TUN off" },
-        HubEngineEntry("core_health", "VpnCoreHealthEngine", "VPN & IP", "Native ELF binary presence & size check on this device", "vpn_front", "Check Binaries") { "4 native cores in nativeLibraryDir" },
+        HubEngineEntry("core_health", "VpnCoreHealthEngine", "VPN & IP", "Native ELF binary presence & size check on this device", "vpn_front", "Check Binaries") { "9 VPN cores + Lyrebird PT" },
         HubEngineEntry("country_ip", "CountryIpCheckEngine", "VPN & IP", "Live exit IP, country, ISP and globe coordinates lookup", "vpn_front", "Check Exit IP") { countryIpEngine.info.value.countryName.ifBlank { "Not checked yet" } },
 
         HubEngineEntry("proxy_parse", "ProxyLinkParseEngine", "Proxy", "Parses SOCKS5/HTTP URLs, host:port, tg:// and t.me links", "vpn_front", "Test Parser") { "Parser engine ready" },
@@ -144,7 +154,7 @@ class EnginesHubViewModel(graph: AppGraph) : BaseVm(graph) {
             _busyKey.value = entry.key
             try {
                 val msg = when (entry.key) {
-                    "aether", "shard", "psiphon", "lantern", "core_health" -> vpnHealthEngine.nativeBinariesStatus().joinToString("\n")
+                    "aether", "shard", "psiphon", "lantern", "tor", "singbox", "anytls", "pnifox_core", "opera_vpn", "core_health" -> vpnHealthEngine.nativeBinariesStatus().joinToString("\n")
                     "vpn_tun" -> "System VPN connected=${vpnTunEngine.vpnState.value.connected}, connecting=${vpnTunEngine.vpnState.value.connecting}"
                     "country_ip" -> countryIpEngine.refresh(true).fold({ "Exit IP: ${it.ip}\nCountry: ${it.countryName} (${it.countryCode})\nCity: ${it.city}\nISP: ${it.isp}\nRoute: ${it.routeLabel}" }, { "IP check failed: ${it.message}" })
                     "proxy_parse" -> proxyParseEngine.parse("tg://socks?server=1.2.3.4&port=1080&user=u&pass=p").toString()

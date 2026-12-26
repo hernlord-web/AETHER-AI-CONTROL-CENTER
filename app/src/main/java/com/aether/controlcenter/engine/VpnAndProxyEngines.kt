@@ -49,6 +49,41 @@ class LanternTunnelEngine(private val multi: MultiEngineManager) {
     suspend fun stop(): Result<Unit> = multi.stopSystemVpn(EngineId.LANTERN)
 }
 
+class TorNetworkEngine(private val multi: MultiEngineManager) {
+    val state get() = multi.states
+    suspend fun startProxy(opts: EngineOptions = EngineOptions()) = multi.start(EngineId.TOR, opts)
+    suspend fun startSystemVpn(opts: EngineOptions = EngineOptions()) = multi.startWithSystemVpn(EngineId.TOR, opts)
+    suspend fun stop() = multi.stopSystemVpn(EngineId.TOR)
+}
+
+class SingBoxMultiEngine(private val multi: MultiEngineManager) {
+    val state get() = multi.states
+    suspend fun startProxy(opts: EngineOptions = EngineOptions()) = multi.start(EngineId.SINGBOX, opts)
+    suspend fun startSystemVpn(opts: EngineOptions = EngineOptions()) = multi.startWithSystemVpn(EngineId.SINGBOX, opts)
+    suspend fun stop() = multi.stopSystemVpn(EngineId.SINGBOX)
+}
+
+class AnyTlsTunnelEngine(private val multi: MultiEngineManager) {
+    val state get() = multi.states
+    suspend fun startProxy(opts: EngineOptions = EngineOptions()) = multi.start(EngineId.ANYTLS, opts)
+    suspend fun startSystemVpn(opts: EngineOptions = EngineOptions()) = multi.startWithSystemVpn(EngineId.ANYTLS, opts)
+    suspend fun stop() = multi.stopSystemVpn(EngineId.ANYTLS)
+}
+
+class PnifoxCoreEngine(private val multi: MultiEngineManager) {
+    val state get() = multi.states
+    suspend fun startProxy(opts: EngineOptions = EngineOptions()) = multi.start(EngineId.PNIFOX_CORE, opts)
+    suspend fun startSystemVpn(opts: EngineOptions = EngineOptions()) = multi.startWithSystemVpn(EngineId.PNIFOX_CORE, opts)
+    suspend fun stop() = multi.stopSystemVpn(EngineId.PNIFOX_CORE)
+}
+
+class OperaVpnEngine(private val multi: MultiEngineManager) {
+    val state get() = multi.states
+    suspend fun startProxy(opts: EngineOptions = EngineOptions()) = multi.start(EngineId.OPERA_VPN, opts)
+    suspend fun startSystemVpn(opts: EngineOptions = EngineOptions()) = multi.startWithSystemVpn(EngineId.OPERA_VPN, opts)
+    suspend fun stop() = multi.stopSystemVpn(EngineId.OPERA_VPN)
+}
+
 class SystemVpnTunEngine(private val multi: MultiEngineManager) {
     val vpnState get() = AetherVpnService.state
     suspend fun stopAll() { multi.stopAll() }
@@ -128,9 +163,15 @@ class AppTotalProxyEngine(private val proxyEngine: ProxyEngine) {
     suspend fun setEnabled(enabled: Boolean): Result<String> = proxyEngine.setAppTotalProxy(enabled)
 }
 
-class CountryIpCheckEngine(private val ipIntel: IpIntelEngine) {
+class CountryIpCheckEngine(private val ipIntel: IpIntelEngine, private val multi: MultiEngineManager? = null) {
     val info get() = ipIntel.info
-    suspend fun refresh(force: Boolean = true, routeLabel: String = "Direct"): Result<IpCountryInfo> = ipIntel.check(force, routeLabel)
+    suspend fun refresh(force: Boolean = true, routeLabel: String = "Direct"): Result<IpCountryInfo> {
+        val pair = multi?.activeSocksProxy()
+        return if (pair != null) {
+            val title = EngineId.fromKey(pair.second.id)?.title ?: pair.second.id
+            ipIntel.checkWithProxy(pair.first, force = force, routeLabel = "${title} Exit (SOCKS5)", explicitProxy = true)
+        } else ipIntel.check(force, routeLabel)
+    }
 }
 
 class GlobeGeoMathEngine {
@@ -147,7 +188,12 @@ class GlobeGeoMathEngine {
 class VpnCoreHealthEngine(private val context: Context) {
     fun nativeBinariesStatus(): List<String> {
         val dir = File(context.applicationInfo.nativeLibraryDir)
-        return listOf("libaether_core.so" to "Aether", "libxray.so" to "SHARD", "libpsiphon_core.so" to "Psiphon", "liblantern_core.so" to "Lantern").map { (f, label) ->
+        return listOf(
+            "libaether_core.so" to "Aether", "libxray.so" to "SHARD", "libpsiphon_core.so" to "Psiphon",
+            "liblantern_core.so" to "Lantern", "libtor.so" to "Tor", "liblyrebird.so" to "Lyrebird PT",
+            "libpnisingbox.so" to "sing-box / AnyTLS / Bridge", "libpnifoxcore.so" to "PNIFOX Core",
+            "liboperaproxy.so" to "Opera VPN"
+        ).map { (f, label) ->
             val file = java.io.File(dir, f)
             "$label: ${if (file.exists()) "${file.length() / (1024 * 1024)} MB present" else "MISSING"}"
         }
