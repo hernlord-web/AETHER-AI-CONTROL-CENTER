@@ -10,7 +10,8 @@ object BC {
         NAV, "AIModelEngine", "ModelManagerService", "BotManager", "PersonaService", "QueueEngine",
         "WebMonitorService", "NetworkManagerService", "SubscriptionService", "KnowledgeEngine",
         "LinkIntelligence", "NotificationCenter", "ZeroTrust", "WorkManager", "MultiEngineManager", "LlmCompletionService", "TerminalEngine",
-        "ProxyEngine", "IpIntelEngine", "SubscriptionHunterEngine", "ActiveDiscoveryEngine", "CacheEngine"
+        "ProxyEngine", "IpIntelEngine", "SubscriptionHunterEngine", "ActiveDiscoveryEngine", "CacheEngine",
+        "TimezoneSpoofer", "ChatViewModel"
     )
 
     private fun c(
@@ -107,6 +108,7 @@ object BC {
     val monSelectArea = c("btn_mon_select_area", "Integrated Browser", "monitor", "Select Area", Icons.Default.HighlightAlt, "WebMonitorService")
     val monChooseThis = c("btn_mon_choose_this", "Integrated Browser", "monitor", "CHOOSE THIS", Icons.Default.RadioButtonChecked, "WebMonitorService")
     val monExpand = c("btn_mon_expand_selection", "Integrated Browser", "monitor", "EXPAND SELECTION", Icons.Default.UnfoldMore, "WebMonitorService")
+    val monShrink = c("btn_mon_shrink_selection", "Integrated Browser", "monitor", "SHRINK SELECTION", Icons.Default.UnfoldLess, "WebMonitorService")
     val monSimilar = c("btn_mon_include_similar", "Integrated Browser", "monitor", "INCLUDE SIMILAR ELEMENTS", Icons.Default.SelectAll, "WebMonitorService")
     val monConfirmSelection = c("btn_mon_confirm_selection", "Integrated Browser", "monitor", "Confirm", Icons.Default.Check, "WebMonitorService")
     val monCancelSelection = c("btn_mon_cancel_selection", "Integrated Browser", "monitor", "Cancel", Icons.Default.Close, "WebMonitorService")
@@ -234,6 +236,9 @@ object BC {
     val vpnFrontConnectVpn = ButtonContract("btn_vpn_front_connect_vpn", "VPN Front", "vpn_front", "Connect System VPN", androidx.compose.material.icons.Icons.Default.VpnKey, "Start engine and route whole device TUN through it", "MultiEngineManager", "engine, options", "Engine SOCKS verified then TUN established")
     val vpnFrontConnectProxy = ButtonContract("btn_vpn_front_connect_proxy", "VPN Front", "vpn_front", "Start Proxy Only", androidx.compose.material.icons.Icons.Default.Router, "Start local SOCKS5 engine without system TUN", "MultiEngineManager", "engine, options", "Local SOCKS5 verified via HTTPS")
     val vpnFrontStop = ButtonContract("btn_vpn_front_stop", "VPN Front", "vpn_front", "Stop VPN / Engine", androidx.compose.material.icons.Icons.Default.Stop, "Stop engine and system VPN", "MultiEngineManager", "engine", "Engine and TUN stopped")
+    val vpnFrontProxyButton = ButtonContract("btn_vpn_front_proxy_mode", "VPN Front", "vpn_front", "Start / Stop Proxy Mode", androidx.compose.material.icons.Icons.Default.Router, "Toggle independent Proxy-Only SOCKS5 mode", "MultiEngineManager", "engine, options", "Local SOCKS5 proxy toggles independently of System VPN")
+    val vpnFrontTimezoneToggle = ButtonContract("btn_vpn_front_timezone_toggle", "VPN Front", "vpn_front", "Toggle IP Timezone Spoof", androidx.compose.material.icons.Icons.Default.Schedule, "App timezone follows exit IP when VPN is on", "TimezoneSpoofer", "enabled", "Timezone spoof on/off")
+    val vpnFrontBestEngine = ButtonContract("btn_vpn_front_best_engine", "VPN Front", "vpn_front", "Auto-Pick Best Engine", androidx.compose.material.icons.Icons.Default.Bolt, "Probe engines and pick lowest latency + healthiest exit", "MultiEngineManager", "engine", "Best engine selected")
     val proxyInsideSave = ButtonContract("btn_proxy_inside_save", "VPN Front", "vpn_front", "Apply Inside Proxy", androidx.compose.material.icons.Icons.Default.Cable, "Parse, save and verify SOCKS5/HTTP/Telegram proxy", "ProxyEngine", "proxy string", "Proxy tested via HTTPS and applied to app HTTP")
     val proxyInsideVerify = ButtonContract("btn_proxy_inside_verify", "VPN Front", "vpn_front", "Verify Proxy Route", androidx.compose.material.icons.Icons.Default.NetworkCheck, "Run HTTPS trace through current proxy route", "ProxyEngine", "mode", "Latency, exit IP and country returned")
     val proxyOpenTelegram = ButtonContract("btn_proxy_open_telegram", "VPN Front", "vpn_front", "Open Inside Telegram", androidx.compose.material.icons.Icons.Default.Send, "Open tg://proxy or tg://socks deep link in Telegram app", "ProxyEngine", "tg:// or t.me link", "Telegram app opens proxy confirmation dialog")

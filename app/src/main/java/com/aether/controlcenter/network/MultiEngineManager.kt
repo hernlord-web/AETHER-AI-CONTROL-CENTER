@@ -91,6 +91,16 @@ data class EngineUiState(
     val chainSummary: String = ""
 )
 
+/** Result of the "Auto Best Engine" probe: lowest verified latency + healthiest exit IP. */
+data class BestEngineResult(
+    val engine: EngineId,
+    val latencyMs: Long,
+    val exitIp: String,
+    val exitCountry: String,
+    val healthScore: Int,
+    val detail: String = ""
+)
+
 /**
  * Supervises all bundled native VPN/proxy cores (existing 4 + pni-vpn and MSN-GUARD cores):
  *  - Aether, Psiphon, SHARD (Xray pool), Lantern (original four)
@@ -926,5 +936,102 @@ class MultiEngineManager(private val context: Context) {
         emergencyStopAllSync()
         awaitServiceStopped(8000)
         return Result.success(Unit)
+    }
+
+    // ------------------------------------------------------------------
+    // Best engine / healthiest exit IP selection
+    // ------------------------------------------------------------------
+
+    /**
+     * "Auto Best Engine": tries the engines that can be probed without extra user input, measures the
+     * real HTTPS round-trip latency through each engine's SOCKS5 exit, reads the exit IP/country and
+     * scores IP health (latency, verify co-location, Cloudflare trace confirmation). The engine with
+     * the highest score — i.e. lowest latency + healthiest exit IP — is returned.
+     *
+     * Engines with custom/credentials options (AnyTLS password, sing-box links) and Tor (too slow)
+     * are skipped. The probe always tears down what it started before returning.
+     */
+    suspend fun pickBestEngine(optionsByEngine: Map<EngineId, EngineOptions>): BestEngineResult? = withContext(Dispatchers.IO) {
+        // Do not disturb a running tunnel: the caller is choosing the next engine to start.
+        val candidates = listOf(EngineId.SHARD, EngineId.AETHER, EngineId.PSIPHON, EngineId.LANTERN, EngineId.PNIFOX_CORE, EngineId.OPERA_VPN)
+        var best: BestEngineResult? = null
+        for (engine in candidates) {
+            val opts = optionsByEngine[engine] ?: EngineOptions()
+            if (engine == EngineId.SINGBOX && opts.singBoxLinks.isBlank() && opts.singBoxProtocol != "outline") continue
+            if (engine == EngineId.ANYTLS && opts.singBoxLinks.isBlank() && opts.peer.isBlank()) continue
+            val result = runCatching { probeEngine(engine, opts) }.getOrNull() ?: continue
+            if (best == null || result.healthScore > best.healthScore ||
+                (result.healthScore == best.healthScore && result.latencyMs < best.latencyMs)) {
+                best = result
+            }
+        }
+        runCatching { emergencyStopAllSync() }
+        best
+    }
+
+    /** Starts one engine as Proxy-Only, probes its exit, then stops it. */
+    private suspend fun probeEngine(engine: EngineId, opts: EngineOptions): BestEngineResult? {
+        if (evalStatusProbeFailed(engine)) return null
+        val r = startInternal(engine, opts.copy(chainUnderlays = emptyList(), chainUpstream = ""), keepSystemVpn = false)
+        val st = r.getOrNull() ?: return null
+        if (!st.running) return null
+        val port = st.socksPort
+        val startedAt = System.currentTimeMillis()
+        // Measure the HTTPS request latency through the exit SOCKS proxy.
+        val probe = probeSocksTiming(port)
+        if (probe == null) { runCatching { stopLocked(engine) }; return null }
+        val (latencyMs, trace) = probe
+        val exitIp = st.exitIp.ifBlank { Regex("(?m)^ip=([^\r\n]+)").find(trace)?.groupValues?.get(1)?.trim().orEmpty() }
+        val exitCc = st.exitCountry.ifBlank { Regex("(?m)^loc=([^\r\n]+)").find(trace)?.groupValues?.get(1)?.trim()?.uppercase().orEmpty() }
+        val health = ipHealthScore(latencyMs, exitCc, trace)
+        runCatching { stopLocked(engine) }
+        return BestEngineResult(
+            engine = engine, latencyMs = latencyMs, exitIp = exitIp, exitCountry = exitCc, healthScore = health,
+            detail = "probe took ${System.currentTimeMillis() - startedAt} ms"
+        )
+    }
+
+    /** Returns true when the engine cannot be auto-probed (needs credentials/links that are not configured). */
+    private fun evalStatusProbeFailed(engine: EngineId): Boolean = when (engine) {
+        EngineId.ANYTLS -> true
+        EngineId.SINGBOX -> true
+        EngineId.TOR -> true
+        else -> false
+    }
+
+    /** Measures the HTTPS round-trip time through the local SOCKS port and returns (ms, body). */
+    private suspend fun probeSocksTiming(port: Int): Pair<Long, String>? {
+        val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))
+        val client = HttpClients.proxiedBuilder(proxy, 5, 6).callTimeout(12, TimeUnit.SECONDS).build()
+        val url = "https://www.cloudflare.com/cdn-cgi/trace?nocache=${System.currentTimeMillis()}"
+        val t0 = System.currentTimeMillis()
+        return try {
+            val r = client.newCall(Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").header("Cache-Control", "no-cache").build()).awaitResponse()
+            r.use { resp ->
+                if (!resp.isSuccessful) return null
+                val body = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
+                val ms = System.currentTimeMillis() - t0
+                if (body.isNotBlank()) ms to body else null
+            }
+        } catch (_: Exception) { null } finally { client.dispatcher.cancelAll() }
+    }
+
+    /**
+     * Health score 0..100 from latency + exit co-location consistency. The Cloudflare trace `loc`
+     * may differ from the geolocation country due to anycast, so a mismatch only costs a small penalty.
+     */
+    private fun ipHealthScore(latencyMs: Long, exitCc: String, trace: String): Int {
+        var score = 100
+        score -= when {
+            latencyMs <= 150 -> 0
+            latencyMs <= 400 -> 10
+            latencyMs <= 800 -> 25
+            latencyMs <= 1500 -> 45
+            else -> 70
+        }
+        val traceLoc = Regex("(?m)^loc=([^\r\n]+)").find(trace)?.groupValues?.get(1)?.trim()?.uppercase().orEmpty()
+        if (exitCc.isNotBlank() && traceLoc.isNotBlank() && exitCc != traceLoc) score -= 15
+        if (trace.contains("h=")) score -= 5 // known proxy/CDN edge hint is worse than a clean trace
+        return score.coerceIn(0, 100)
     }
 }

@@ -109,9 +109,18 @@ fun WebMonitorScreen(vm: MonitorViewModel) {
     var boxMode by remember { mutableStateOf(false) }
     var aiBarOpen by remember { mutableStateOf(false) }
     var aiInput by remember { mutableStateOf("") }
+    // Capture-area state: the selected rectangle (page coords) that will be captured.
+    var areaLabel by remember { mutableStateOf("") }
+    var areaStep by remember { mutableStateOf(24) }
+    var areaScale by remember { mutableStateOf(1) }
 
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val bridgeJs = remember { context.assets.open("selector_bridge.js").bufferedReader().use { it.readText() } }
+    val tzSpoofer = remember { runCatching { (context.applicationContext as? com.aether.controlcenter.AetherApplication)?.graph?.timezoneSpoofer }.getOrNull() }
+    fun injectTimezone(v: WebView) {
+        val sp = tzSpoofer ?: return
+        runCatching { if (sp.enabled) v.evaluateJavascript(sp.webViewTimezoneJs(), null) }
+    }
 
     fun applySelectionJson(json: String) {
         val parsed = parseSelectorPayload(json)
@@ -164,6 +173,8 @@ fun WebMonitorScreen(vm: MonitorViewModel) {
             override fun onPageFinished(view: WebView?, u: String?) {
                 if (u != null) { currentUrl = u; urlText = u }
                 progress = 100
+                // Spoof the JS timezone to the VPN exit-IP timezone (per-page injection).
+                view?.let { v -> injectTimezone(v) }
                 if (currentSelectMode.value) {
                     view?.evaluateJavascript(bridgeJs) {}
                     view?.evaluateJavascript("window.__aether && window.__aether.enable(true);", null)
@@ -218,15 +229,29 @@ fun WebMonitorScreen(vm: MonitorViewModel) {
 
     fun enterSelectMode() {
         selectedItems = emptyList()
+        areaLabel = ""
+        boxMode = false
         tab = 0
         selectMode = true
     }
 
     fun exitSelectMode() {
         selectMode = false
-        evalJs("if (window.__aether) { window.__aether.clear(); window.__aether.enable(false); }")
+        boxMode = false
+        areaLabel = ""
+        evalJs("if (window.__aether) { window.__aether.enableBox(false); window.__aether.resetAll(); window.__aether.enable(false); }")
     }
 
+    /** Reads the area label/step from a bridge JSON response {label, step, area}. */
+    fun applyAreaJson(json: String) {
+        val o = runCatching { appJson.parseToJsonElement(json).jsonObject }.getOrNull() ?: return
+        o["label"]?.jsonPrimitive?.contentOrNull?.let { areaLabel = it }
+        o["step"]?.jsonPrimitive?.intOrNull?.let { areaStep = it }
+        (o["area"] as? JsonObject)?.let { areaLabel = "${it["w"]?.jsonPrimitive?.intOrNull ?: 0}×${it["h"]?.jsonPrimitive?.intOrNull ?: 0}" }
+        applySelectionJson(json)
+    }
+
+    /** Confirm: if an area is drawn, capture ONLY its content and save it as a single text target. */
     fun confirmPickerTop() {
         if (selectedItems.isNotEmpty()) {
             evalJs("document.documentElement.outerHTML") { domHtml ->
@@ -240,6 +265,33 @@ fun WebMonitorScreen(vm: MonitorViewModel) {
                     vm.savePickedTargetsAutoSite(currentUrl, currentUrl, fromJs, liveDomHtml = domHtml.ifBlank { null }) { boxMode = false; exitSelectMode() }
                 }
             }
+        }
+    }
+
+    fun confirmAreaCapture() {
+        if (areaLabel.isNotBlank()) {
+            evalJs("(window.__aether ? window.__aether.captureAreaContent() : '{}')") { capJson ->
+                val cap = runCatching { appJson.parseToJsonElement(capJson).jsonObject }.getOrNull()
+                val text = cap?.get("text")?.jsonPrimitive?.contentOrNull.orEmpty().trim()
+                val area = cap?.get("area") as? JsonObject
+                val desc = TargetDescriptor(
+                    cssSelector = "#__aether_area_capture",
+                    textFingerprint = text.take(200),
+                    previewText = text.take(240),
+                    tagName = "area",
+                    domPath = "capture-area ${areaLabel}"
+                )
+                val items = if (text.isNotBlank()) listOf(desc to false) else selectedItems
+                evalJs("document.documentElement.outerHTML") { domHtml ->
+                    vm.savePickedTargetsAutoSite(currentUrl, currentUrl, items, liveDomHtml = domHtml.ifBlank { null }) {
+                        boxMode = false
+                        exitSelectMode()
+                    }
+                    if (items.isEmpty()) vm.showLocalHint("Nothing selectable inside the area — enlarge it with +")
+                }
+            }
+        } else {
+            confirmPickerTop()
         }
     }
 
@@ -403,7 +455,7 @@ fun WebMonitorScreen(vm: MonitorViewModel) {
                                 }
                                 Surface(
                                     shape = RoundedCornerShape(10.dp), color = PickerGreenBright,
-                                    modifier = Modifier.size(44.dp).testTag(BC.monConfirmSelection.id).clickable { confirmPickerTop() }
+                                    modifier = Modifier.size(44.dp).testTag(BC.monConfirmSelection.id).clickable { confirmAreaCapture() }
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
                                         Icon(Icons.Default.Check, contentDescription = "Confirm", tint = Color.White, modifier = Modifier.size(28.dp))
@@ -478,19 +530,50 @@ fun WebMonitorScreen(vm: MonitorViewModel) {
                                             boxMode = !boxMode
                                             evalJs("window.__aether && window.__aether.enableBox(${boxMode});")
                                         },
-                                        label = { Text(if (boxMode) "Box Drag: ON" else "Drag Area Box") },
+                                        label = { Text(if (boxMode) "Area Box: ON (drag on page)" else "Draw Area Box") },
                                         modifier = Modifier.testTag("monBoxModeChip")
                                     )
-                                    Text("Drag a rectangle around content to grab that exact region", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                                    Text(
+                                        if (areaLabel.isNotBlank()) "Area: $areaLabel px" else "Drag a rectangle around the content you want to capture",
+                                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f)
+                                    )
                                 }
-                                Button(
-                                    onClick = {
-                                        evalJs("(window.__aether ? window.__aether.expandSelection() : '{\"selected\":[]}')") { res -> applySelectionJson(res) }
-                                    },
-                                    colors = ButtonDefaults.buttonColors(containerColor = PickerGreen, contentColor = Color.White),
-                                    shape = RoundedCornerShape(8.dp),
-                                    modifier = Modifier.fillMaxWidth().height(44.dp).testTag(BC.monExpand.id)
-                                ) { Text(s("expand"), fontWeight = FontWeight.SemiBold) }
+                                // ---- Expandable capture area controls: +/- size, grow / shrink the selected area ----
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                    OutlinedButton(
+                                        onClick = { evalJs("window.__aether && window.__aether.growArea()") { res -> applyAreaJson(res) } },
+                                        contentPadding = PaddingValues(horizontal = 6.dp), modifier = Modifier.weight(1f).testTag("monAreaPlus")
+                                    ) { Text("➕ Larger area", style = MaterialTheme.typography.labelSmall) }
+                                    OutlinedButton(
+                                        onClick = { evalJs("window.__aether && window.__aether.shrinkArea()") { res -> applyAreaJson(res) } },
+                                        contentPadding = PaddingValues(horizontal = 6.dp), modifier = Modifier.weight(1f).testTag("monAreaMinus")
+                                    ) { Text("➖ Smaller area", style = MaterialTheme.typography.labelSmall) }
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                    TextButton(onClick = { evalJs("window.__aether && window.__aether.changeAreaScale(-1)") { res -> applyAreaJson(res) } }, modifier = Modifier.testTag("monAreaStepMinus")) { Text("– step", style = MaterialTheme.typography.labelSmall) }
+                                    Text("Step: ${areaStep}px", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    TextButton(onClick = { evalJs("window.__aether && window.__aether.changeAreaScale(1)") { res -> applyAreaJson(res) } }, modifier = Modifier.testTag("monAreaStepPlus")) { Text("+ step", style = MaterialTheme.typography.labelSmall) }
+                                    Spacer(Modifier.weight(1f))
+                                    TextButton(onClick = { evalJs("window.__aether && window.__aether.clearArea()") { res -> applyAreaJson(res); areaLabel = "" } }) { Text("Reset area", style = MaterialTheme.typography.labelSmall) }
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                    Button(
+                                        onClick = {
+                                            evalJs("(window.__aether ? window.__aether.expandSelection() : '{\"selected\":[]}')") { res -> applySelectionJson(res) }
+                                        },
+                                        colors = ButtonDefaults.buttonColors(containerColor = PickerGreen, contentColor = Color.White),
+                                        shape = RoundedCornerShape(8.dp),
+                                        modifier = Modifier.weight(1f).height(44.dp).testTag(BC.monExpand.id)
+                                    ) { Text(s("expand"), fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelMedium) }
+                                    Button(
+                                        onClick = {
+                                            evalJs("(window.__aether ? window.__aether.shrinkElementSelection() : '{\"selected\":[]}')") { res -> applySelectionJson(res) }
+                                        },
+                                        colors = ButtonDefaults.buttonColors(containerColor = PickerGreen, contentColor = Color.White),
+                                        shape = RoundedCornerShape(8.dp),
+                                        modifier = Modifier.weight(1f).height(44.dp).testTag(BC.monShrink.id)
+                                    ) { Text("SHRINK", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelMedium) }
+                                }
 
                                 Button(
                                     onClick = {

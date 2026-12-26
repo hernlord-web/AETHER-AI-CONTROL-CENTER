@@ -1,7 +1,7 @@
 (function() {
-  if (window.__aether && window.__aether.version === '1.2') return;
+  if (window.__aether && window.__aether.version === '1.3') return;
   var state = {
-    version: '1.2',
+    version: '1.3',
     enabled: false,
     multiSelect: false,
     excludeMode: false,
@@ -15,8 +15,77 @@
     future: [],
     selected: [], // {css, exclude}
     overlay: null,
-    previewOverlays: []
+    previewOverlays: [],
+    // ---- Area capture (capture ONLY the selected region) ----
+    // Capture-area rectangle in PAGE coordinates (CSS px, scroll offset applied).
+    area: null,            // {x, y, w, h}
+    areaDiv: null,         // visual rect
+    areaStep: 24,          // base step in CSS px for + / - controls
+    areaScale: 1,          // multiplier (index into AREA_SCALE)
+    minArea: 16
   };
+  var AREA_SCALE = [1, 2, 4, 8, 16];
+  var VIEW_W = 0, VIEW_H = 0;
+  function viewport() {
+    var de = document.documentElement;
+    VIEW_W = window.innerWidth || (de ? de.clientWidth : 0);
+    VIEW_H = window.innerHeight || (de ? de.clientHeight : 0);
+    if (!VIEW_W || !VIEW_H) {
+      // webview may report 0 before first layout
+      VIEW_W = (de && de.clientWidth) || 360;
+      VIEW_H = (de && de.clientHeight) || 640;
+    }
+    return { w: VIEW_W, h: VIEW_H };
+  }
+  function clampArea(a) {
+    var vp = viewport();
+    var dw = (document.documentElement && document.documentElement.scrollWidth) || vp.w;
+    var dh = (document.documentElement && document.documentElement.scrollHeight) || vp.h;
+    var maxW = Math.max(1, Math.max(dw, vp.w));
+    var maxH = Math.max(1, Math.max(dh, vp.h));
+    a.w = Math.max(state.minArea, Math.min(a.w, maxW));
+    a.h = Math.max(state.minArea, Math.min(a.h, maxH));
+    a.x = Math.max(0, Math.min(a.x, maxW - a.w));
+    a.y = Math.max(0, Math.min(a.y, maxH - a.h));
+    // never taller/wider than the viewport of page width where possible
+    if (a.w > vp.w) a.w = vp.w;
+    if (a.h > vp.h) a.h = vp.h;
+    if (a.x + a.w > maxW) a.x = Math.max(0, maxW - a.w);
+    if (a.y + a.h > maxH) a.y = Math.max(0, maxH - a.h);
+    a.w = Math.round(a.w); a.h = Math.round(a.h); a.x = Math.round(a.x); a.y = Math.round(a.y);
+    return a;
+  }
+  function areaStepPx() {
+    return Math.round(state.areaStep * (AREA_SCALE[state.areaScale] || 1));
+  }
+  function setCustomOverlay() {
+    if (state.areaDiv && document.contains(state.areaDiv)) return state.areaDiv;
+    var d = document.createElement('div');
+    d.id = '__aether_area_overlay';
+    d.setAttribute('data-aether-preview', '1');
+    document.documentElement.appendChild(d);
+    state.areaDiv = d;
+    return d;
+  }
+  function drawAreaDiv() {
+    if (!state.area) { hideAreaDiv(); return; }
+    var d = setCustomOverlay();
+    var a = state.area;
+    d.setAttribute('style',
+      'position:absolute;z-index:2147483647;pointer-events:none;box-sizing:border-box;' +
+      'left:' + a.x + 'px;top:' + a.y + 'px;width:' + a.w + 'px;height:' + a.h + 'px;' +
+      'border:2px dashed #FF8A00;background:rgba(255,138,0,0.10);' +
+      'box-shadow:0 0 0 99999px rgba(0,0,0,0.34);display:block;');
+  }
+  function hideAreaDiv() { if (state.areaDiv) state.areaDiv.style.display = 'none'; }
+  function areaLabel(a) {
+    return a ? (Math.round(a.w) + '×' + Math.round(a.h)) : '0×0';
+  }
+  function areaJson(extra) {
+    var o = { ok: !!state.area, area: state.area, step: areaStepPx(), label: areaLabel(state.area) };
+    if (extra) for (var k in extra) o[k] = extra[k];
+    return JSON.stringify(o);
+  }
   window.__aether = state;
 
   function cssEscape(s) {
@@ -259,6 +328,30 @@
     state.renderSelected();
     return JSON.stringify({ok: true, action: 'EXPAND_SELECTION', current: d, selected: state.selected});
   };
+  /** Reverse of expandSelection: walks DOWN into the largest child of the currently picked element. */
+  state.shrinkElementSelection = function() {
+    var el = state.currentEl || state.hoverEl;
+    if (!el || !el.children || !el.children.length) return JSON.stringify({ok: false, message: 'No child element to shrink into', selected: state.selected});
+    pushHistory();
+    var best = null, bestArea = 0;
+    for (var i = 0; i < el.children.length; i++) {
+      var c = el.children[i];
+      if (isOverlayNode(c) || c.id === '__aether_overlay' || c.id === '__aether_area_overlay') continue;
+      var r = c.getBoundingClientRect();
+      var area = r.width * r.height;
+      // prefer the child that contains the click point / largest readable block
+      if (area > bestArea) { bestArea = area; best = c; }
+    }
+    if (!best) return JSON.stringify({ok: false, message: 'No child element to shrink into', selected: state.selected});
+    state.currentEl = best;
+    var d = describe(best);
+    if (!state.multiSelect) state.selected = [];
+    state.selected = state.selected.filter(function(s) { return s.css !== d.cssSelector; });
+    state.selected.push({css: d.cssSelector, exclude: !!state.excludeMode, descriptor: d});
+    positionBox(best);
+    state.renderSelected();
+    return JSON.stringify({ok: true, action: 'SHRINK_SELECTION', current: d, selected: state.selected});
+  };
   state.includeSimilar = function(applyPreview) {
     var el = state.currentEl || state.hoverEl;
     if (!el) return JSON.stringify({ok: false, message: 'Tap a reference element first'});
@@ -423,6 +516,17 @@
     state.dragBox = null;
     removeBoxDiv();
     state.suppressClickUntil = Date.now() + 450;
+    var x0 = Math.min(d.x0, d.x1), y0 = Math.min(d.y0, d.y1);
+    var w = Math.abs(d.x1 - d.x0), h = Math.abs(d.y1 - d.y0);
+    // A real drag = custom capture area (capture ONLY this rectangle). Tiny drag = tap → element pick.
+    if (w >= 12 && h >= 12) {
+      state.area = clampArea({ x: x0 + window.pageXOffset, y: y0 + window.pageYOffset, w: w, h: h });
+      state.boxMode = false;
+      try { document.documentElement.style.cursor = ''; } catch(err) {}
+      drawAreaDiv();
+      if (window.AetherBridge) window.AetherBridge.onCandidate(JSON.stringify({action: 'AREA_SET', area: state.area, label: areaLabel(state.area), selected: state.selected, current: state.currentEl ? describe(state.currentEl) : null}));
+      return;
+    }
     var el = pickContainerForBox(d.x0, d.y0, d.x1, d.y1);
     if (el) {
       pushHistory();
@@ -448,6 +552,184 @@
     if (!on) removeBoxDiv();
     try { document.documentElement.style.cursor = on ? 'crosshair' : ''; } catch(e) {}
     return state.boxMode;
+  };
+
+  // ------------------------------------------------------------------
+  // Area capture API (capture only the selected rectangle)
+  // ------------------------------------------------------------------
+  /** Creates the area from the currently picked element's bounding box (used when no area exists yet). */
+  state.areaFromElement = function() {
+    var el = state.currentEl || state.hoverEl;
+    if (!el && state.selected && state.selected.length) {
+      try { el = document.querySelector(state.selected[state.selected.length - 1].css); } catch(e) {}
+    }
+    if (!el) return JSON.stringify({ok: false, message: 'Tap an element or drag an Area Box first', area: null});
+    var r = el.getBoundingClientRect();
+    state.area = clampArea({ x: r.left + window.pageXOffset, y: r.top + window.pageYOffset, w: r.width, h: r.height });
+    drawAreaDiv();
+    return areaJson({ action: 'AREA_SET' });
+  };
+  /** Expands the capture area in all directions (by one step or by the given px). */
+  state.growArea = function(px) {
+    if (!state.area) { var r = JSON.parse(state.areaFromElement()); if (!r.ok) return JSON.stringify(r); }
+    var d = (px != null && px > 0) ? px : areaStepPx();
+    var a = state.area;
+    state.area = clampArea({ x: a.x - d, y: a.y - d, w: a.w + d * 2, h: a.h + d * 2 });
+    drawAreaDiv();
+    return areaJson({ action: 'AREA_GROW' });
+  };
+  /** Shrinks the capture area in all directions (by one step or by the given px). */
+  state.shrinkArea = function(px) {
+    if (!state.area) return JSON.stringify({ok: false, message: 'No area to shrink', area: null});
+    var d = (px != null && px > 0) ? px : areaStepPx();
+    var a = state.area;
+    var nw = Math.max(state.minArea, a.w - d * 2);
+    var nh = Math.max(state.minArea, a.h - d * 2);
+    // keep the centre stable when it can't shrink further on one axis
+    state.area = clampArea({
+      x: a.x + Math.round((a.w - nw) / 2), y: a.y + Math.round((a.h - nh) / 2),
+      w: nw, h: nh
+    });
+    drawAreaDiv();
+    return areaJson({ action: 'AREA_SHRINK' });
+  };
+  /** Changes the step size used by +/- (zoom of the expandable area control). dir: +1 bigger step, -1 smaller. */
+  state.changeAreaScale = function(dir) {
+    state.areaScale = Math.max(0, Math.min(AREA_SCALE.length - 1, (state.areaScale || 0) + (dir < 0 ? -1 : 1)));
+    return areaJson({ action: 'AREA_SCALE', scale: AREA_SCALE[state.areaScale], step: areaStepPx() });
+  };
+  state.setAreaStep = function(px) {
+    if (px && px > 0) state.areaStep = Math.max(2, Math.min(500, Math.round(px)));
+    return areaJson({ action: 'AREA_STEP', step: areaStepPx() });
+  };
+  state.getArea = function() { return areaJson({ scale: AREA_SCALE[state.areaScale] || 1 }); };
+  state.clearArea = function() {
+    state.area = null;
+    hideAreaDiv();
+    return JSON.stringify({ok: true, area: null, cleared: true});
+  };
+  /** Scrolls the area into view so the user can see what will be captured. */
+  state.scrollAreaIntoView = function() {
+    if (!state.area) return JSON.stringify({ok: false});
+    var a = state.area;
+    window.scrollTo(Math.max(0, a.x - 8), Math.max(0, a.y - 8));
+    return areaJson();
+  };
+  /** Coordinates relative to the visible viewport (for fixed-position overlays during capture). */
+  state.areaViewportRect = function() {
+    if (!state.area) return null;
+    var a = state.area;
+    return { x: a.x - window.pageXOffset, y: a.y - window.pageYOffset, w: a.w, h: a.h };
+  };
+
+  /**
+   * Extracts parsed content of ONLY the selected capture area (or the selected elements when no
+   * area exists): text blocks, links and images whose rectangles intersect the area.
+   * Returns JSON: { ok, area, text, lines:[{text, x, y, w, h}], links:[{href, text}], images:[{src, alt}] }
+   */
+  state.captureAreaContent = function() {
+    var out = { ok: false, area: state.area, text: '', lines: [], links: [], images: [], elements: 0 };
+    var a = state.area;
+    var inArea = function(r) {
+      if (!r || r.width < 2 || r.height < 2) return false;
+      var rx = r.left + window.pageXOffset, ry = r.top + window.pageYOffset;
+      return !(rx + r.width < a.x + 1 || rx > a.x + a.w - 1 || ry + r.height < a.y + 1 || ry > a.y + a.h - 1);
+    };
+    var clipped = function(r) {
+      var rx = r.left + window.pageXOffset, ry = r.top + window.pageYOffset;
+      var l = Math.max(rx, a.x), t = Math.max(ry, a.y);
+      var rr = Math.min(rx + r.width, a.x + a.w), bb = Math.min(ry + r.height, a.y + a.h);
+      return { x: Math.round(l), y: Math.round(t), w: Math.max(0, Math.round(rr - l)), h: Math.max(0, Math.round(bb - t)) };
+    };
+    var seenEls = [];
+    var pushText = function(el, line) {
+      var t = (line || '').replace(/\s+/g, ' ').trim();
+      if (!t) return;
+      if (out.lines.length < 400) out.lines.push({ text: t.substring(0, 400), x: 0, y: 0, w: 0, h: 0 });
+    };
+    try {
+      var els = [];
+      if (a) {
+        var all = document.body ? document.body.querySelectorAll('*') : [];
+        for (var i = 0; i < all.length; i++) {
+          var el = all[i];
+          if (isOverlayNode(el) || el.id === '__aether_area_overlay') continue;
+          var r = el.getBoundingClientRect();
+          if (!inArea(r)) continue;
+          els.push(el);
+        }
+        // Text lines from text nodes intersecting the area (clipped to area)
+        var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null, false);
+        var node;
+        while ((node = walker.nextNode())) {
+          var parent = node.parentElement;
+          if (!parent || isOverlayNode(parent)) continue;
+          var range = document.createRange();
+          try { range.selectNodeContents(node); } catch(e) { continue; }
+          var rects = range.getClientRects();
+          if (!rects || !rects.length) continue;
+          var hit = false;
+          for (var k = 0; k < rects.length; k++) { if (inArea(rects[k])) { hit = true; break; } }
+          if (!hit) continue;
+          var tn = (node.nodeValue || '').replace(/\s+/g, ' ').trim();
+          if (!tn) continue;
+          if (out.lines.length < 400) {
+            var first = rects[0];
+            var c = clipped(first);
+            out.lines.push({ text: tn.substring(0, 500), x: c.x, y: c.y, w: c.w, h: c.h });
+          }
+        }
+        out.elements = els.length;
+        // Links and images intersecting the area
+        var as = document.body ? document.body.querySelectorAll('a[href]') : [];
+        for (var li = 0; li < as.length && out.links.length < 120; li++) {
+          var lnk = as[li];
+          if (!inArea(lnk.getBoundingClientRect())) continue;
+          var href = lnk.href || lnk.getAttribute('href') || '';
+          if (href && href.indexOf('javascript:') !== 0) {
+            out.links.push({ href: href.substring(0, 500), text: (lnk.innerText || lnk.textContent || '').replace(/\s+/g, ' ').trim().substring(0, 200) });
+          }
+        }
+        var ims = document.body ? document.body.querySelectorAll('img') : [];
+        for (var im = 0; im < ims.length && out.images.length < 80; im++) {
+          if (!inArea(ims[im].getBoundingClientRect())) continue;
+          out.images.push({ src: (ims[im].currentSrc || ims[im].src || '').substring(0, 500), alt: (ims[im].alt || '').substring(0, 120) });
+        }
+        out.text = out.lines.map(function(l) { return l.text; }).join('\n');
+        out.ok = out.lines.length > 0 || out.links.length > 0 || out.images.length > 0;
+      } else if (state.selected && state.selected.length) {
+        // No area drawn yet → capture the selected elements' own text.
+        for (var s = 0; s < state.selected.length; s++) {
+          var sel = state.selected[s];
+          try {
+            var found = document.querySelectorAll(sel.css);
+            for (var f = 0; f < found.length && f < 20; f++) {
+              var fe = found[f];
+              var ft = (fe.innerText || fe.textContent || '').replace(/\s+/g, ' ').trim();
+              if (ft) pushText(fe, ft);
+              if (fe.href) out.links.push({ href: fe.href, text: ft.substring(0, 200) });
+            }
+          } catch(e) {}
+        }
+        out.text = out.lines.map(function(l) { return l.text; }).join('\n');
+        out.ok = out.text.length > 0;
+      }
+    } catch(e) {
+      out.error = String(e && e.message || e);
+    }
+    return JSON.stringify(out);
+  };
+
+  state.resetAll = function() {
+    state.selected = [];
+    state.currentEl = null;
+    state.area = null;
+    state.history = [];
+    state.future = [];
+    hideAreaDiv();
+    clearPreviewOverlays();
+    hideBox();
+    return JSON.stringify({ok: true});
   };
 
   return 'aether-selector-ready';

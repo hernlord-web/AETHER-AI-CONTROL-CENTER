@@ -41,7 +41,22 @@ class AetherVpnService : VpnService() {
     override fun onCreate() {
         super.onCreate()
         instanceAlive = true
+        activeInstance = this
         cleaned.set(false)
+    }
+
+    /** Called from [stopService] so an in-flight connect is aborted synchronously on the same tap. */
+    private fun killForStop() {
+        connectJob?.cancel()
+        connectJob = null
+        statsJob?.cancel()
+        statsJob = null
+        cleaned.set(true)
+        runCatching { if (HevJniBridge.TProxyIsRunning()) HevJniBridge.TProxyStopService() }
+        runCatching { tunFd?.close() }
+        tunFd = null
+        activeSocksPort = 0
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -210,6 +225,7 @@ class AetherVpnService : VpnService() {
         cleanup(stopEngines = true)
         serviceScope.cancel()
         instanceAlive = false
+        if (activeInstance === this) activeInstance = null
         super.onDestroy()
     }
 
@@ -267,6 +283,9 @@ class AetherVpnService : VpnService() {
         private val _state = MutableStateFlow(VpnUiState())
         val state: StateFlow<VpnUiState> = _state
 
+        /** Set by the service instance so stopService() can cancel an in-flight connect synchronously. */
+        @Volatile private var activeInstance: AetherVpnService? = null
+
         fun startService(context: Context, serverName: String, serverIpv4: String, dns1: String, dns2: String, socksPort: Int) {
             val i = Intent(context, AetherVpnService::class.java).apply {
                 action = ACTION_CONNECT
@@ -279,10 +298,17 @@ class AetherVpnService : VpnService() {
             context.startForegroundService(i)
         }
 
+        /**
+         * Stops the System VPN immediately and synchronously:
+         *  - flips the observable state to disconnected at once (UI reacts on the same tap),
+         *  - cancels any in-flight connect job so a slow "connecting" can never resurrect the tunnel,
+         *  - kills the native tunnel + every engine process,
+         *  - tears down the VpnService instance (onDestroy → cleanup → stopSelf).
+         */
         fun stopService(context: Context) {
             // Update UI state immediately so observers never see a stale connected=true flag.
             _state.value = VpnUiState()
-            // context.stopService works even when the app is backgrounded (startService would throw on Android 8+).
+            runCatching { activeInstance?.killForStop() }
             runCatching { MultiEngineManager.getInstance(context).emergencyStopAllSync() }
             runCatching { context.stopService(Intent(context, AetherVpnService::class.java)) }
         }

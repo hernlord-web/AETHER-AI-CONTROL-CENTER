@@ -15,6 +15,7 @@ import com.aether.controlcenter.data.db.AetherDatabase
 import com.aether.controlcenter.knowledge.KnowledgeEngine
 import com.aether.controlcenter.knowledge.LinkIntelligence
 import com.aether.controlcenter.monitor.WebMonitorService
+import com.aether.controlcenter.network.AetherVpnService
 import com.aether.controlcenter.network.NetworkManagerService
 import com.aether.controlcenter.network.SubscriptionService
 import com.aether.controlcenter.network.XrayProcessManager
@@ -42,6 +43,7 @@ class AppGraph(private val app: Application) {
     val networkManager: NetworkManagerService by lazy { NetworkManagerService(app, db, zeroTrust, notificationCenter, xrayProcess, multiEngine) }
     val proxyEngine: com.aether.controlcenter.network.ProxyEngine by lazy { com.aether.controlcenter.network.ProxyEngine(app, multiEngine, xrayProcess) }
     val ipIntel: com.aether.controlcenter.network.IpIntelEngine by lazy { com.aether.controlcenter.network.IpIntelEngine { proxyEngine.effectiveProxy() } }
+    val timezoneSpoofer: com.aether.controlcenter.network.TimezoneSpoofer by lazy { com.aether.controlcenter.network.TimezoneSpoofer(app) }
     val cacheEngine: com.aether.controlcenter.util.CacheEngine by lazy { com.aether.controlcenter.util.CacheEngine(app) }
     val subscriptionService: SubscriptionService by lazy { SubscriptionService(app, db, zeroTrust, proxyProvider = { proxyEngine.effectiveProxy() }) }
     val subHunter: com.aether.controlcenter.network.SubscriptionHunterEngine by lazy { com.aether.controlcenter.network.SubscriptionHunterEngine(app, webSearch, subscriptionService, cacheEngine) { proxyEngine.effectiveProxy() } }
@@ -63,6 +65,25 @@ class AppGraph(private val app: Application) {
     val proactiveService: ProactiveService by lazy { ProactiveService(db, botManager, llmCompletion, queueEngine, notificationCenter, zeroTrust) }
 
     init {
+        // IP-based fake timezone: whenever a fresh exit-IP lookup arrives with a timezone, switch the
+        // app process (and system clock when permitted) to the VPN exit location automatically.
+        appScope.launch {
+            ipIntel.info.collect { info ->
+                if (info.checkedAt > 0L && (info.tunneled || info.ip.isNotBlank())) {
+                    runCatching { if (timezoneSpoofer.applyForIp(info)) timezoneSpoofer.rememberLastApplied(info.timezone) }
+                }
+            }
+        }
+        // Restore the real timezone as soon as the tunnel is fully off.
+        appScope.launch {
+            multiEngine.states.collect { st ->
+                val anyRunning = st.values.any { it.running || it.starting }
+                val vpnOn = AetherVpnService.state.value.connected || AetherVpnService.state.value.connecting
+                if (!anyRunning && !vpnOn && timezoneSpoofer.state.value.spoofing) {
+                    runCatching { timezoneSpoofer.onTunnelStopped() }
+                }
+            }
+        }
         queueEngine = QueueEngine(db, aiEngine, knowledgeEngine, linkIntelligence, notificationCenter, zeroTrust, llmCompletionProvider = { llmCompletion }, botManagerProvider = { botManager }, decisionTriageProvider = { prompt -> if (com.aether.controlcenter.ai.DecisionSettings.autoTriageEnabled(app)) decisionEngine.triageIncoming(prompt) else null })
         botManager = BotManager(app, db, zeroTrust, notificationCenter, { proxyEngine.effectiveProxy() }) { task ->
             queueEngine.enqueueIncoming(task)

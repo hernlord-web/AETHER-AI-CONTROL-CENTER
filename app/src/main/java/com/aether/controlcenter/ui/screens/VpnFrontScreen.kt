@@ -61,12 +61,23 @@ fun VpnFrontScreen(vm: VpnFrontViewModel, onNavigate: (String) -> Unit = {}) {
         if (intent != null) vpnLauncher.launch(intent) else vm.onVpnPermissionResult(true)
     }
 
+    // If the screen was left while a connect was still spinning (e.g. process went to background),
+    // clear the transient busy flags so the buttons never stay stuck.
+    LaunchedEffect(Unit) {
+        vm.clearStaleBusyState()
+    }
+
     LaunchedEffect(Unit) {
         if (vm.ipInfo.value.checkedAt == 0L && !com.aether.controlcenter.ui.theme.isRobolectricRuntime()) vm.checkIp(force = true)
     }
     val connectionMode by vm.connectionMode.collectAsState()
     val selectedEngine by vm.selectedEngine.collectAsState()
+    val vpnBusy by vm.vpnBusy.collectAsState()
+    val proxyBusy by vm.proxyBusy.collectAsState()
+    val tzState by vm.tzState.collectAsState()
     val anyEngineRunning = engineStates.values.any { it.running || it.starting }
+    val vpnActive = vpnState.connected || vpnState.connecting || vpnBusy
+    val proxyActive = anyEngineRunning || proxyBusy
 
     // Keep globe auto-centered on country when a fresh IP result arrives
     var centerToken by remember { mutableStateOf(0) }
@@ -82,7 +93,7 @@ fun VpnFrontScreen(vm: VpnFrontViewModel, onNavigate: (String) -> Unit = {}) {
         contentPadding = PaddingValues(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Front-and-center simple VPN control: System VPN by default, Proxy only by explicit choice.
+        // Front-and-center simple VPN control: VPN circular button and Proxy button are fully independent.
         item {
             DashboardCard(
                 title = null,
@@ -92,25 +103,32 @@ fun VpnFrontScreen(vm: VpnFrontViewModel, onNavigate: (String) -> Unit = {}) {
                     Text("AETHER VPN", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.ExtraBold, color = MaterialTheme.colorScheme.primary)
                     StatusBadge(
                         when {
+                            vpnState.connected && proxyActive -> "VPN + PROXY ON"
                             vpnState.connected -> "VPN CONNECTED"
-                            vpnState.connecting -> "STARTING VPN…"
-                            anyEngineRunning -> "PROXY ON"
+                            vpnState.connecting || vpnBusy -> "STARTING VPN…"
+                            proxyActive -> "PROXY ON"
                             else -> "DISCONNECTED"
                         },
-                        if (vpnState.connected) ext.success else if (vpnState.connecting || anyEngineRunning) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant
+                        when {
+                            vpnState.connected -> ext.success
+                            vpnState.connecting || vpnBusy -> MaterialTheme.colorScheme.secondary
+                            proxyActive -> ext.warning
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
                     )
                 }
+                // Circular VPN power button — toggles ONLY the System VPN; a single tap while connected stops it immediately.
                 JellyPowerButton(
-                    isOn = vpnState.connected || (connectionMode == "PROXY" && anyEngineRunning),
-                    busy = vpnState.connecting || busyEngine != null,
+                    isOn = vpnActive,
+                    busy = vpnState.connecting || vpnBusy,
                     onClick = { vm.toggleMainPower() }
                 )
                 Text(
                     when {
-                        vpnState.connected -> "Protected by Android System VPN • tap button to disconnect"
-                        connectionMode == "PROXY" && anyEngineRunning -> "Proxy Only active — System VPN is OFF"
+                        vpnState.connected -> "System VPN active • single tap the circle to disconnect immediately"
+                        vpnState.connecting || vpnBusy -> "Starting System VPN — tap the circle to cancel"
                         vpnState.error != null -> "VPN error: ${vpnState.error}"
-                        else -> if (connectionMode == "VPN") "Tap to start System VPN (recommended)" else "Proxy Only selected — apps route via local SOCKS5"
+                        else -> "Tap the circle to start System VPN (TUN) • engine: ${selectedEngine.title}"
                     },
                     modifier = Modifier.fillMaxWidth(),
                     textAlign = TextAlign.Center,
@@ -118,7 +136,31 @@ fun VpnFrontScreen(vm: VpnFrontViewModel, onNavigate: (String) -> Unit = {}) {
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface
                 )
-                // Mode selector: VPN first & default, Proxy only when user explicitly chooses it
+                // Dedicated Proxy-Only toggle — completely independent from the circular VPN button.
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    SecondaryButton(
+                        action(BC.vpnFrontProxyButton.forItem(selectedEngine.key), loading = proxyBusy, enabled = !proxyBusy) { vm.toggleProxyMode() },
+                        textOverride = when {
+                            proxyBusy -> "Starting Proxy…"
+                            anyEngineRunning -> "Stop Proxy Mode"
+                            else -> "Start Proxy Mode (SOCKS5)"
+                        }
+                    )
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            if (anyEngineRunning) "Proxy Only ON • SOCKS5 127.0.0.1:${engineStates.values.firstOrNull { it.running }?.socksPort ?: selectedEngine.defaultSocksPort}"
+                            else "Proxy Only OFF • local SOCKS5, no System VPN",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (anyEngineRunning) ext.success else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                Text(
+                    "The circle (VPN) and the proxy button are independent: one never starts or stops the other.",
+                    style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                HorizontalDivider()
+                // Mode selector chips: chooses the default transport for the engine card below (does not connect).
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
                         selected = connectionMode == "VPN",
@@ -143,6 +185,25 @@ fun VpnFrontScreen(vm: VpnFrontViewModel, onNavigate: (String) -> Unit = {}) {
                             modifier = Modifier.testTag("simple_engine_${eng.name}")
                         )
                     }
+                }
+                // Fake IP timezone status line
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Column(Modifier.weight(1f)) {
+                        Text("IP timezone (fake location)", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            when {
+                                tzState.spoofing -> "Timezone set to ${tzState.timezoneId} ${tzState.offsetLabel} ${if (tzState.appliedToSystem) "• system clock" else "• app/WebView"} (was ${tzState.deviceTimezone})"
+                                else -> "Device timezone: ${tzState.deviceTimezone} • changes automatically to VPN exit IP timezone"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (tzState.spoofing) ext.success else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = vm.timezoneSpoofEnabled(),
+                        onCheckedChange = { vm.setTimezoneSpoof(it) },
+                        modifier = Modifier.testTag(BC.vpnFrontTimezoneToggle.id)
+                    )
                 }
             }
         }
@@ -428,6 +489,10 @@ fun VpnFrontScreen(vm: VpnFrontViewModel, onNavigate: (String) -> Unit = {}) {
                     PrimaryButton(action(BC.vpnFrontConnectVpn.forItem(engine.key), loading = isBusy) { vm.setConnectionMode("VPN"); vm.setSelectedEngine(engine); vm.connectVpn(engine) }, textOverride = "System VPN")
                     SecondaryButton(action(BC.vpnFrontConnectProxy.forItem(engine.key), enabled = !isBusy, loading = isBusy) { vm.setConnectionMode("PROXY"); vm.setSelectedEngine(engine); vm.connectProxy(engine) }, textOverride = "Proxy Only")
                     DangerButton(action(BC.vpnFrontStop.forItem(engine.key), enabled = true) { vm.stopEngine(engine) }, textOverride = "Stop All")
+                    SecondaryButton(action(BC.vpnFrontBestEngine) { vm.pickBestEngine() }, textOverride = "Auto Best Engine")
+                }
+                if (busyEngine == "auto_best") {
+                    Text("Probing engines for lowest latency + healthiest exit…", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     TextButton(onClick = { showLogs = !showLogs }, modifier = Modifier.testTag("btn_engine_logs_toggle")) { Text(if (showLogs) "Hide Core Logs" else "Show Core Logs (${st.logs.size})") }

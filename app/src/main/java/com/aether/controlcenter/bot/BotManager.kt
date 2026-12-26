@@ -253,14 +253,139 @@ class BotManager(
 
     private fun botSecretPlainSafe(bot: BotEntity): String = runCatching { botSecretPlain(bot) }.getOrDefault("")
 
+    // ---------------------------------------------------------------------
+    // Telegram confirmation flow (approve / reject a reply waiting for review)
+    // ---------------------------------------------------------------------
+
+    /** Approves a queued task from Telegram. Returns a human-readable result line. */
+    private suspend fun approveTelegramTask(taskId: String): String {
+        val qe = runCatching { (context.applicationContext as? com.aether.controlcenter.AetherApplication)?.graph?.queueEngine }.getOrNull()
+            ?: return "⚠️ Approve failed: queue engine is not available"
+        val t = db.queueDao().getById(taskId)
+        if (t == null) {
+            val prev = db.queueDao().listByStatus("COMPLETED", 50).firstOrNull { it.id == taskId }
+            return if (prev != null) "⚠️ Task is ${prev.status} — nothing to approve" else "⚠️ Task not found (it may have expired)"
+        }
+        if (t.status == "APPROVED" || t.status == "COMPLETED") return "✅ Already approved"
+        if (t.status != "WAITING_APPROVAL") return "⚠️ Task status is ${t.status}; only tasks waiting for approval can be approved"
+        return qe.approveTask(taskId).fold(
+            onSuccess = {
+                _runtime.value = _runtime.value.copy(lastActivity = "Approved task ${taskId.take(8)} from Telegram")
+                "✅ Approved — reply is being published"
+            },
+            onFailure = { e -> "⚠️ Approve failed: ${e.message?.take(160)}" }
+        )
+    }
+
+    /** Rejects a queued task from Telegram. Returns a human-readable result line. */
+    private suspend fun rejectTelegramTask(taskId: String): String {
+        val qe = runCatching { (context.applicationContext as? com.aether.controlcenter.AetherApplication)?.graph?.queueEngine }.getOrNull()
+            ?: return "⚠️ Reject failed: queue engine is not available"
+        val t = db.queueDao().getById(taskId)
+        if (t == null) return "⚠️ Task not found (it may have expired)"
+        if (t.status == "CANCELLED") return "🚫 Already rejected"
+        if (t.status != "WAITING_APPROVAL") return "⚠️ Task status is ${t.status}; only tasks waiting for approval can be rejected"
+        return qe.rejectTask(taskId).fold(
+            onSuccess = {
+                _runtime.value = _runtime.value.copy(lastActivity = "Rejected task ${taskId.take(8)} from Telegram")
+                "🚫 Rejected — reply will not be sent"
+            },
+            onFailure = { e -> "⚠️ Reject failed: ${e.message?.take(160)}" }
+        )
+    }
+
+    /** Handles an inline keyboard button press (ap:<taskId> / rj:<taskId>). */
+    private suspend fun handleTelegramCallback(bot: BotEntity, u: TgUpdate, tgApi: TelegramApi) {
+        val cbId = u.callbackQueryId ?: return
+        val data = u.callbackData.orEmpty().trim()
+        val (verb, taskId) = when {
+            data.startsWith("ap:") -> "approve" to data.removePrefix("ap:").trim()
+            data.startsWith("approve:") -> "approve" to data.removePrefix("approve:").trim()
+            data.startsWith("rj:") -> "reject" to data.removePrefix("rj:").trim()
+            data.startsWith("reject:") -> "reject" to data.removePrefix("reject:").trim()
+            else -> "" to ""
+        }
+        if (verb.isBlank() || taskId.isBlank()) {
+            runCatching { tgApi.answerCallbackQuery(cbId, "Unknown action") }
+            return
+        }
+        // Restrict confirmations to the chat the approval prompt was sent to (or bot owners in private chat).
+        val task = db.queueDao().getById(taskId)
+        val taskChat = task?.targetExternalId.orEmpty()
+        if (taskChat.isNotBlank() && u.chatId.isNotBlank() && taskChat != u.chatId) {
+            runCatching { tgApi.answerCallbackQuery(cbId, "This approval belongs to another chat", showAlert = true) }
+            return
+        }
+        val resultText = if (verb == "approve") approveTelegramTask(taskId) else rejectTelegramTask(taskId)
+        runCatching { tgApi.answerCallbackQuery(cbId, resultText.take(180), showAlert = resultText.startsWith("⚠️")) }
+        val ok = resultText.startsWith("✅") || resultText.startsWith("🚫")
+        if (ok && u.chatId.isNotBlank() && u.messageId > 0) {
+            val orig = task?.result?.take(1500).orEmpty()
+            val newText = (if (verb == "approve") "✅ Approved" else "🚫 Rejected") + (if (orig.isNotBlank()) "\n\n$orig" else "")
+            runCatching { tgApi.editMessageText(u.chatId, u.messageId, newText) }
+        }
+        _runtime.value = _runtime.value.copy(lastActivity = "$verb task ${taskId.take(8)} via Telegram button")
+        zeroTrust.audit(if (verb == "approve") "TG_APPROVE_CALLBACK" else "TG_REJECT_CALLBACK", "telegram", ok, taskId)
+    }
+
+    /**
+     * Sends the Approve / Reject inline keyboard prompt to Telegram for a reply waiting for approval.
+     * Called by the queue engine when a TELEGRAM task enters WAITING_APPROVAL. Returns true when delivered.
+     */
+    suspend fun sendTelegramApprovalPrompt(task: QueueTaskEntity): Boolean {
+        val bot = task.botId?.let { db.botDao().getById(it) } ?: return false
+        if (bot.platform != "TELEGRAM") return false
+        val chatId = task.targetExternalId?.takeIf { it.isNotBlank() } ?: bot.defaultTargetId?.takeIf { it.isNotBlank() } ?: return false
+        val draft = task.result?.trim().orEmpty()
+        if (draft.isBlank()) return false
+        val api = TelegramApi(botSecretPlainSafe(bot), proxyProvider(), bot.apiBaseUrl.ifBlank { null })
+        val label = when (task.type) {
+            "TELEGRAM_POST" -> "Channel post"
+            else -> "Reply"
+        }
+        val prompt = "🔔 $label awaiting approval\n\n${draft.take(3500)}\n\nTask: ${task.id.take(12)}"
+        return runCatching {
+            api.sendMessage(chatId, prompt, replyMarkup = TelegramApi.approvalReplyMarkup(task.id))
+            true
+        }.getOrElse { e ->
+            _runtime.value = _runtime.value.copy(lastActivity = "Approval prompt failed: ${e.message?.take(60)}")
+            false
+        }
+    }
+
     private suspend fun handleTelegramUpdate(bot: BotEntity, u: TgUpdate) {
         if (u.fromIsBot) return
         if (isBlockedOrDisallowed(bot, u.chatId, u.userId, u.username)) return
-        val rawText = u.text.trim()
         val tgApi = TelegramApi(botSecretPlain(bot), proxyProvider(), bot.apiBaseUrl.ifBlank { null })
+        // ---- Inline keyboard button press: approve / reject a queued reply ----
+        if (u.callbackQueryId != null) {
+            handleTelegramCallback(bot, u, tgApi)
+            return
+        }
+        val rawText = u.text.trim()
         when {
+            rawText.startsWith("/approve", ignoreCase = true) -> {
+                val taskId = rawText.removePrefix("/approve").trim()
+                if (taskId.isBlank()) {
+                    runCatching { tgApi.sendMessage(u.chatId, "Usage: /approve <task id> — or tap the ✅ Approve button on the approval prompt") }
+                } else {
+                    val res = approveTelegramTask(taskId)
+                    runCatching { tgApi.sendMessage(u.chatId, res) }
+                }
+                return
+            }
+            rawText.startsWith("/reject", ignoreCase = true) -> {
+                val taskId = rawText.removePrefix("/reject").trim()
+                if (taskId.isBlank()) {
+                    runCatching { tgApi.sendMessage(u.chatId, "Usage: /reject <task id> — or tap the ❌ Reject button on the approval prompt") }
+                } else {
+                    val res = rejectTelegramTask(taskId)
+                    runCatching { tgApi.sendMessage(u.chatId, res) }
+                }
+                return
+            }
             rawText.startsWith("/start") -> {
-                runCatching { tgApi.sendMessage(u.chatId, "AETHER AI bot is online. Send me any message to chat with the LLM. Commands: /search <query>, /status, /id, /help") }
+                runCatching { tgApi.sendMessage(u.chatId, "AETHER AI bot is online. Send me any message to chat with the LLM. Commands: /search <query>, /approve <id>, /reject <id>, /status, /id, /help") }
                 return
             }
             rawText.startsWith("/id") -> {
@@ -268,7 +393,7 @@ class BotManager(
                 return
             }
             rawText.startsWith("/help") -> {
-                runCatching { tgApi.sendMessage(u.chatId, "Commands:\n/search <topic> — answer using live web search\n/status — show bot status\n/id — show chat and user IDs\nOr just write any question in any language.") }
+                runCatching { tgApi.sendMessage(u.chatId, "Commands:\n/search <topic> — answer using live web search\n/approve <id> — approve a pending reply\n/reject <id> — reject a pending reply\n/status — show bot status\n/id — show chat and user IDs\nOr just write any question in any language.") }
                 return
             }
             rawText.startsWith("/status") -> {

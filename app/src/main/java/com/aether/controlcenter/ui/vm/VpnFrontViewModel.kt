@@ -1,14 +1,15 @@
 package com.aether.controlcenter.ui.vm
 
+import android.content.Context
 import androidx.lifecycle.viewModelScope
 import com.aether.controlcenter.AppGraph
 import com.aether.controlcenter.network.AetherVpnService
 import com.aether.controlcenter.network.EngineId
 import com.aether.controlcenter.network.EngineOptions
 import com.aether.controlcenter.network.IpCountryInfo
-import com.aether.controlcenter.network.IpIntelEngine
 import com.aether.controlcenter.network.ProxyEngineState
 import com.aether.controlcenter.network.ProxySourceMode
+import com.aether.controlcenter.network.TimezoneSpoofer
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 
@@ -17,12 +18,22 @@ class VpnFrontViewModel(private val graphRef: AppGraph) : BaseVm(graphRef) {
     val vpnState = AetherVpnService.state
     val proxyState: StateFlow<ProxyEngineState> = graph.proxyEngine.state
     val ipInfo: StateFlow<IpCountryInfo> = graph.ipIntel.info
+    val tzState: StateFlow<TimezoneSpoofer.TzState> = graph.timezoneSpoofer.state
 
     private val _options = MutableStateFlow(EngineId.entries.associate { it to EngineOptions() })
     val options: StateFlow<Map<EngineId, EngineOptions>> = _options.asStateFlow()
 
+    /** Key of the engine currently starting/stopping (for spinners). Null when idle. */
     private val _busyEngine = MutableStateFlow<String?>(null)
     val busyEngine: StateFlow<String?> = _busyEngine
+
+    /** True while a VPN connect attempt is in flight (system VPN path). */
+    private val _vpnBusy = MutableStateFlow(false)
+    val vpnBusy: StateFlow<Boolean> = _vpnBusy
+
+    /** True while a Proxy-Only connect attempt is in flight (SOCKS5 path). */
+    private val _proxyBusy = MutableStateFlow(false)
+    val proxyBusy: StateFlow<Boolean> = _proxyBusy
 
     private val _ipChecking = MutableStateFlow(false)
     val ipChecking: StateFlow<Boolean> = _ipChecking
@@ -30,47 +41,100 @@ class VpnFrontViewModel(private val graphRef: AppGraph) : BaseVm(graphRef) {
     private val _vpnPending = MutableStateFlow<Pair<EngineId, EngineOptions>?>(null)
     val vpnPending: StateFlow<Pair<EngineId, EngineOptions>?> = _vpnPending
 
-    private val prefs = graphRef.publicContext.getSharedPreferences("aether_vpn_front", android.content.Context.MODE_PRIVATE)
+    private val prefs = graphRef.publicContext.getSharedPreferences("aether_vpn_front", Context.MODE_PRIVATE)
     private val _connectionMode = MutableStateFlow(prefs.getString("connection_mode", "VPN") ?: "VPN") // VPN by default; PROXY only when user chooses
     val connectionMode: StateFlow<String> = _connectionMode.asStateFlow()
 
     private val _selectedEngine = MutableStateFlow(EngineId.AETHER)
     val selectedEngine: StateFlow<EngineId> = _selectedEngine.asStateFlow()
 
+    /** Generation counters so a newer toggle always wins over a slow in-flight start. */
+    private var vpnGen = 0
+    private var proxyGen = 0
+
     fun setSelectedEngine(e: EngineId) { _selectedEngine.value = e }
 
+    /**
+     * Selects the default mode (used by the System VPN / Proxy Only mode chips).
+     * Switching the selected mode does NOT connect or disconnect anything — the two transports are
+     * started and stopped by their own dedicated buttons (circular VPN power button / Proxy button).
+     */
     fun setConnectionMode(mode: String) {
         val m = if (mode.uppercase() == "PROXY") "PROXY" else "VPN"
         _connectionMode.value = m
         prefs.edit().putString("connection_mode", m).apply()
-        // Switching explicitly to Proxy disconnects System VPN so the mode is never ambiguous.
-        if (m == "PROXY" && vpnState.value.connected) {
-            viewModelScope.launch {
-                graphRef.multiEngine.stopSystemVpn(EngineId.AETHER)
-                graphRef.multiEngine.stopAll()
-                graphRef.networkManager.setManualAppProxyHostPort(null)
-            }
-        }
     }
 
+    /** Hard stop everything: system VPN, TUN, native engines, manual app proxy, and restore timezone. */
     fun stopAllAndVpn() {
+        vpnGen++
+        proxyGen++
+        // Immediate, synchronous teardown — no waiting on coroutines so the UI reacts on the same tap.
+        runCatching { AetherVpnService.stopService(graphRef.publicContext) }
+        runCatching { graphRef.multiEngine.emergencyStopAllSync() }
+        runCatching { graphRef.timezoneSpoofer.onTunnelStopped() }
+        _vpnBusy.value = false
+        _proxyBusy.value = false
+        _busyEngine.value = null
         viewModelScope.launch {
-            _busyEngine.value = "stop_all"
-            runCatching {
-                graphRef.multiEngine.stopAll()
-                graphRef.networkManager.setManualAppProxyHostPort(null)
-            }
+            runCatching { graphRef.xrayProcess.stop() }
+            runCatching { graphRef.networkManager.setManualAppProxyHostPort(null) }
             show("VPN and proxy stopped")
             checkIp(true)
-            _busyEngine.value = null
         }
     }
 
+    /**
+     * VPN power button. Toggles ONLY the System VPN:
+     *  - if VPN is connected / connecting → stop the VPN immediately (single tap).
+     *  - if VPN is off → start it with the selected engine.
+     * It never starts or stops Proxy-Only mode.
+     */
     fun toggleMainPower() {
-        val anyActive = vpnState.value.connected || vpnState.value.connecting || engineStates.value.values.any { it.running || it.starting }
-        if (anyActive) stopAllAndVpn()
-        else if (_connectionMode.value == "PROXY") connectProxy(_selectedEngine.value)
-        else connectVpn(_selectedEngine.value)
+        val vpnOn = vpnState.value.connected || vpnState.value.connecting || _vpnBusy.value
+        if (vpnOn) stopVpnNow() else connectVpn(_selectedEngine.value)
+    }
+
+    /** Stops ONLY the System VPN (immediate). Proxy-Only mode is left untouched if it is not involved. */
+    fun stopVpnNow() {
+        vpnGen++
+        _vpnBusy.value = false
+        _vpnPending.value = null
+        runCatching { AetherVpnService.stopService(graphRef.publicContext) }
+        runCatching { graphRef.multiEngine.emergencyStopAllSync() }
+        runCatching { graphRef.timezoneSpoofer.onTunnelStopped() }
+        _busyEngine.value = null
+        viewModelScope.launch {
+            runCatching { graphRef.xrayProcess.stop() }
+            runCatching { graphRef.networkManager.setManualAppProxyHostPort(null) }
+            show("VPN stopped")
+            checkIp(true)
+        }
+    }
+
+    /**
+     * Proxy-mode button. Toggles ONLY Proxy-Only mode (local SOCKS5, no System VPN):
+     *  - if a proxy engine is running / starting → stop it immediately.
+     *  - otherwise → start the selected engine as a SOCKS5 proxy.
+     * It never starts or stops the System VPN.
+     */
+    fun toggleProxyMode() {
+        val proxyOn = proxyBusy.value || engineStates.value.values.any { it.running || it.starting }
+        if (proxyOn) stopProxyNow() else connectProxy(_selectedEngine.value)
+    }
+
+    /** Stops ONLY Proxy-Only mode (immediate). */
+    fun stopProxyNow() {
+        proxyGen++
+        _proxyBusy.value = false
+        _busyEngine.value = null
+        runCatching { graphRef.multiEngine.emergencyStopAllSync() }
+        runCatching { graphRef.timezoneSpoofer.onTunnelStopped() }
+        viewModelScope.launch {
+            runCatching { graphRef.networkManager.setManualAppProxyHostPort(null) }
+            show("Proxy stopped")
+            checkIp(true)
+        }
     }
 
     fun updateOptions(engine: EngineId, transform: (EngineOptions) -> EngineOptions) {
@@ -95,28 +159,44 @@ class VpnFrontViewModel(private val graphRef: AppGraph) : BaseVm(graphRef) {
             } else {
                 graph.ipIntel.check(force = force, routeLabel = routeLabel)
             }
-            result.onFailure { show("IP check: ${it.message?.take(100)}") }
+            result.onFailure {
+                if (force) show("IP check: ${it.message?.take(100)}")
+            }
+            // Fake timezone follows the exit IP automatically whenever it is tunneled.
+            result.onSuccess { info ->
+                if (info.tunneled && info.timezone.isNotBlank()) {
+                    runCatching { graph.timezoneSpoofer.applyForIp(info) }
+                }
+            }
             _ipChecking.value = false
         }
     }
 
+    /** Proxy Only: start a local SOCKS5 engine. Does NOT touch the System VPN. */
     fun connectProxy(engine: EngineId) {
-        if (_busyEngine.value != null) return
+        if (_proxyBusy.value) return
+        val gen = ++proxyGen
         viewModelScope.launch {
+            _proxyBusy.value = true
             _busyEngine.value = engine.key
             val opts = _options.value[engine] ?: EngineOptions()
-            val r = graph.multiEngine.start(engine, opts)
-            r.onSuccess { st ->
-                graph.networkManager.setManualAppProxyHostPort("127.0.0.1:${st.socksPort}")
-                show("${engine.title} SOCKS5 verified on 127.0.0.1:${st.socksPort}")
-                checkIp(force = true)
-            }.onFailure { if (it.message != "Stopped by user") show("${engine.title} failed: ${it.message?.take(140)}") }
-            _busyEngine.value = null
+            try {
+                val r = graph.multiEngine.start(engine, opts)
+                if (gen != proxyGen) return@launch
+                r.onSuccess { st ->
+                    graph.networkManager.setManualAppProxyHostPort("127.0.0.1:${st.socksPort}")
+                    show("${engine.title} SOCKS5 verified on 127.0.0.1:${st.socksPort}")
+                    checkIp(force = true)
+                }.onFailure { if (it.message != "Stopped by user") show("${engine.title} failed: ${it.message?.take(140)}") }
+            } finally {
+                if (gen == proxyGen) { _proxyBusy.value = false; _busyEngine.value = null }
+            }
         }
     }
 
+    /** System VPN: start TUN + engine. Does NOT touch Proxy-Only mode (unless the same engine chain must be replaced). */
     fun connectVpn(engine: EngineId) {
-        if (_busyEngine.value != null) return
+        if (_vpnBusy.value) return
         val opts = _options.value[engine] ?: EngineOptions()
         if (graph.networkManager.needsVpnPermission()) {
             _vpnPending.value = engine to opts
@@ -133,26 +213,66 @@ class VpnFrontViewModel(private val graphRef: AppGraph) : BaseVm(graphRef) {
     }
 
     private fun startVpnNow(engine: EngineId, opts: EngineOptions) {
+        val gen = ++vpnGen
         viewModelScope.launch {
+            _vpnBusy.value = true
             _busyEngine.value = engine.key
-            val r = graph.multiEngine.startWithSystemVpn(engine, opts)
-            r.onSuccess { st ->
-                graph.networkManager.setManualAppProxyHostPort("127.0.0.1:${st.socksPort}")
-                show("${engine.title} System VPN active • exit ${st.exitIp} (${st.exitCountry})")
-                checkIp(force = true)
-            }.onFailure { if (it.message != "Stopped by user") show("${engine.title} VPN failed: ${it.message?.take(140)}") }
-            _busyEngine.value = null
+            try {
+                val r = graph.multiEngine.startWithSystemVpn(engine, opts)
+                if (gen != vpnGen) return@launch
+                r.onSuccess { st ->
+                    graph.networkManager.setManualAppProxyHostPort("127.0.0.1:${st.socksPort}")
+                    show("${engine.title} System VPN active • exit ${st.exitIp} (${st.exitCountry})")
+                    checkIp(force = true)
+                }.onFailure { if (it.message != "Stopped by user") show("${engine.title} VPN failed: ${it.message?.take(140)}") }
+            } finally {
+                if (gen == vpnGen) { _vpnBusy.value = false; _busyEngine.value = null }
+            }
         }
     }
 
     fun stopEngine(engine: EngineId) {
+        stopAllAndVpn()
+    }
+
+    /**
+     * Clears leftover transient flags ("starting", busy) that can get stuck if the screen was left
+     * mid-connect or the process was recreated. It never touches a genuinely running tunnel/engine.
+     */
+    fun clearStaleBusyState() {
+        val vpnConnected = vpnState.value.connected
+        if (!vpnConnected && !com.aether.controlcenter.network.AetherVpnService.instanceAlive) {
+            _vpnBusy.value = false
+            _vpnPending.value = null
+        }
+        if (_busyEngine.value == "stop_all" || _busyEngine.value == "auto_best") _busyEngine.value = null
+        val anyReal = engineStates.value.values.any { it.running }
+        if (!anyReal) _proxyBusy.value = false
+    }
+
+    /**
+     * Auto-pick the best engine: probes every engine that can be measured and selects the one with
+     * the lowest verified HTTPS exit latency + healthiest exit IP. Falls back to the fastest SHARD
+     * candidate ranking when probing is not possible.
+     */
+    fun pickBestEngine() {
+        if (_busyEngine.value == "auto_best" || _busyEngine.value != null) return
         viewModelScope.launch {
-            _busyEngine.value = "stop_all"
-            graph.multiEngine.stopAll()
-            graph.networkManager.setManualAppProxyHostPort(null)
-            show("VPN, chain and all engines stopped")
-            checkIp(force = true)
-            _busyEngine.value = null
+            _busyEngine.value = "auto_best"
+            try {
+                val report = graph.multiEngine.pickBestEngine(_options.value)
+                if (report != null) {
+                    _selectedEngine.value = report.engine
+                    _options.value = _options.value + (report.engine to (_options.value[report.engine] ?: EngineOptions()))
+                    show("Best: ${report.engine.title} • ${report.latencyMs} ms • exit ${report.exitIp.ifBlank { "?" }} ${report.exitCountry} • health ${report.healthScore}/100")
+                } else {
+                    show("No engine could be probed right now — try again")
+                }
+            } catch (e: Exception) {
+                show("Auto-pick failed: ${e.message?.take(120)}")
+            } finally {
+                _busyEngine.value = null
+            }
         }
     }
 
@@ -191,4 +311,23 @@ class VpnFrontViewModel(private val graphRef: AppGraph) : BaseVm(graphRef) {
     }
 
     fun shareTelegramProxy(input: String): String? = runCatching { graph.proxyEngine.telegramShareUrl(input) }.getOrNull()
+
+    // ---- Fake timezone controls ----
+    fun setTimezoneSpoof(enabled: Boolean) {
+        graph.timezoneSpoofer.enabled = enabled
+        if (!enabled) {
+            graph.timezoneSpoofer.restore()
+            show("IP timezone spoofing off — device timezone restored")
+        } else {
+            val tz = ipInfo.value.timezone.ifBlank { ipInfo.value.countryCode }
+            if (ipInfo.value.tunneled && tz.isNotBlank()) {
+                graph.timezoneSpoofer.applyForIp(ipInfo.value)
+                show("IP timezone spoofing on")
+            } else {
+                show("IP timezone spoofing on — it applies automatically when the VPN is connected")
+            }
+        }
+    }
+
+    fun timezoneSpoofEnabled(): Boolean = graph.timezoneSpoofer.enabled
 }

@@ -40,7 +40,10 @@ data class TgUpdate(
     val text: String,
     val dateSec: Long,
     val isChannelPost: Boolean = false,
-    val fromIsBot: Boolean = false
+    val fromIsBot: Boolean = false,
+    // Inline-keyboard callback (Approve / Reject buttons) — null for normal messages.
+    val callbackQueryId: String? = null,
+    val callbackData: String? = null
 )
 
 data class TgBotIdentity(val id: Long, val username: String, val firstName: String)
@@ -93,11 +96,41 @@ class TelegramApi(private val token: String, proxy: Proxy? = null, baseUrlOverri
             put("offset", offset)
             put("limit", 50)
             put("timeout", timeoutSec)
-            putJsonArray("allowed_updates") { add(JsonPrimitive("message")); add(JsonPrimitive("channel_post")) }
+            putJsonArray("allowed_updates") {
+                add(JsonPrimitive("message"))
+                add(JsonPrimitive("channel_post"))
+                add(JsonPrimitive("callback_query"))
+            }
         })
         val arr = r.jsonArray
         return arr.mapNotNull { el ->
             val obj = el.jsonObject
+            val updateId = obj["update_id"]?.jsonPrimitive?.longOrNull ?: return@mapNotNull null
+            // Inline keyboard button press (Approve / Reject confirmation)
+            val cb = obj["callback_query"]?.jsonObject
+            if (cb != null) {
+                val cbMsg = cb["message"]?.jsonObject
+                val chat = cbMsg?.get("chat")?.jsonObject
+                val from = cb["from"]?.jsonObject
+                val chatId = chat?.get("id")?.jsonPrimitive?.longOrNull?.toString() ?: ""
+                val title = chat?.get("title")?.jsonPrimitive?.content
+                    ?: chat?.get("first_name")?.jsonPrimitive?.content
+                    ?: chat?.get("username")?.jsonPrimitive?.content.orEmpty()
+                return@mapNotNull TgUpdate(
+                    updateId = updateId,
+                    messageId = cbMsg?.get("message_id")?.jsonPrimitive?.longOrNull ?: 0L,
+                    chatId = chatId,
+                    chatTitle = title,
+                    userId = from?.get("id")?.jsonPrimitive?.longOrNull?.toString().orEmpty(),
+                    username = from?.get("username")?.jsonPrimitive?.content ?: from?.get("first_name")?.jsonPrimitive?.content.orEmpty(),
+                    text = "",
+                    dateSec = cb["date"]?.jsonPrimitive?.longOrNull ?: (cbMsg?.get("date")?.jsonPrimitive?.longOrNull ?: 0L),
+                    isChannelPost = chat?.get("type")?.jsonPrimitive?.content == "channel",
+                    fromIsBot = from?.get("is_bot")?.jsonPrimitive?.booleanOrNull ?: false,
+                    callbackQueryId = cb["id"]?.jsonPrimitive?.content,
+                    callbackData = cb["data"]?.jsonPrimitive?.content
+                )
+            }
             val chanPost = obj["channel_post"]?.jsonObject != null
             val msg = obj["message"]?.jsonObject ?: obj["channel_post"]?.jsonObject ?: obj["edited_message"]?.jsonObject ?: return@mapNotNull null
             val text = msg["text"]?.jsonPrimitive?.content ?: return@mapNotNull null
@@ -109,7 +142,7 @@ class TelegramApi(private val token: String, proxy: Proxy? = null, baseUrlOverri
                 ?: chat["first_name"]?.jsonPrimitive?.content
                 ?: chat["username"]?.jsonPrimitive?.content.orEmpty()
             TgUpdate(
-                updateId = obj["update_id"]!!.jsonPrimitive.long,
+                updateId = updateId,
                 messageId = msg["message_id"]!!.jsonPrimitive.long,
                 chatId = chatId,
                 chatTitle = title,
@@ -123,20 +156,48 @@ class TelegramApi(private val token: String, proxy: Proxy? = null, baseUrlOverri
         }
     }
 
-    suspend fun sendMessage(chatId: String, text: String): List<Long> {
+    /**
+     * Sends a text message. When [replyMarkup] is provided (e.g. an inline_keyboard JSON object)
+     * it is attached so the message renders inline buttons (Approve / Reject confirmation).
+     */
+    suspend fun sendMessage(chatId: String, text: String, replyMarkup: JsonObject? = null): List<Long> {
         val chunks = splitText(text, 4000)
         val ids = mutableListOf<Long>()
-        for (chunk in chunks) {
+        for ((index, chunk) in chunks.withIndex()) {
+            val isLast = index == chunks.lastIndex
             val r = call("sendMessage", buildJsonObject {
                 val cidLong = chatId.toLongOrNull()
                 if (cidLong != null) put("chat_id", cidLong) else put("chat_id", chatId)
                 put("text", chunk)
                 put("disable_web_page_preview", true)
+                if (isLast && replyMarkup != null) put("reply_markup", replyMarkup)
             }).jsonObject
             ids.add(r["message_id"]?.jsonPrimitive?.longOrNull ?: 0L)
         }
         return ids
     }
+
+    /** Edits the text of an already-sent message (used to replace the approval prompt with its outcome). */
+    suspend fun editMessageText(chatId: String, messageId: Long, text: String): Boolean = runCatching {
+        call("editMessageText", buildJsonObject {
+            val cidLong = chatId.toLongOrNull()
+            if (cidLong != null) put("chat_id", cidLong) else put("chat_id", chatId)
+            put("message_id", messageId)
+            put("text", text.take(3900))
+            put("disable_web_page_preview", true)
+        })
+        true
+    }.getOrDefault(false)
+
+    /** Acknowledges a callback_query press so the Telegram client stops the loading spinner. */
+    suspend fun answerCallbackQuery(callbackQueryId: String, text: String = "", showAlert: Boolean = false): Boolean = runCatching {
+        call("answerCallbackQuery", buildJsonObject {
+            put("callback_query_id", callbackQueryId)
+            if (text.isNotBlank()) put("text", text.take(200))
+            put("show_alert", showAlert)
+        })
+        true
+    }.getOrDefault(false)
 
     suspend fun getChatMemberStatus(chatId: String, userId: Long): String {
         val r = call("getChatMember", buildJsonObject {
@@ -156,6 +217,25 @@ class TelegramApi(private val token: String, proxy: Proxy? = null, baseUrlOverri
     suspend fun getBotUsername(): String = getMe().username
 
     companion object {
+        /**
+         * Builds the inline keyboard JSON for a reply awaiting approval.
+         * Callback data format: "ap:<taskId>" / "rj:<taskId>" (≤ 64 bytes, short on purpose).
+         */
+        fun approvalReplyMarkup(taskId: String): JsonObject = buildJsonObject {
+            put("inline_keyboard", buildJsonArray {
+                add(buildJsonArray {
+                    add(buildJsonObject {
+                        put("text", "✅ Approve")
+                        put("callback_data", "ap:$taskId")
+                    })
+                    add(buildJsonObject {
+                        put("text", "❌ Reject")
+                        put("callback_data", "rj:$taskId")
+                    })
+                })
+            })
+        }
+
         fun splitText(text: String, maxLen: Int): List<String> {
             val clean = text.trim()
             if (clean.length <= maxLen) return listOf(clean.ifBlank { "…" })

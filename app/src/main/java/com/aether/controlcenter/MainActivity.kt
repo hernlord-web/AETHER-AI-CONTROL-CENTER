@@ -200,7 +200,8 @@ private fun AetherRoot(settingsVm: SettingsAdminViewModel) {
                     }
                     composable("ai_studio") {
                         val vm: StudioViewModel = graphViewModel { g, app -> StudioViewModel(g, app) }
-                        AiStudioScreen(vm, onOpenModels = { navigateTab("models") }, onOpenApiProviders = { navigateTab("api_providers") })
+                        val chatVm: com.aether.controlcenter.ui.vm.ChatViewModel = graphViewModel { g, _ -> com.aether.controlcenter.ui.vm.ChatViewModel(g) }
+                        AiStudioScreen(vm, chatVm, onOpenModels = { navigateTab("models") }, onOpenApiProviders = { navigateTab("api_providers") })
                     }
                     composable("bots") {
                         val vm: BotViewModel = graphViewModel { g, app -> BotViewModel(g, app) }

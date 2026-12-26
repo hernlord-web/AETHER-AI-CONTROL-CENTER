@@ -292,6 +292,14 @@ class QueueEngine(
                         "approval:${task.id}",
                         24 * 3600_000
                     )
+                    // Telegram confirmation: send the draft with inline Approve / Reject buttons.
+                    if ((task.platform ?: "").uppercase() == "TELEGRAM" || task.type.startsWith("TELEGRAM")) {
+                        runCatching {
+                            botManagerProvider().sendTelegramApprovalPrompt(draftSaved.copy(status = "WAITING_APPROVAL"))
+                        }.onFailure { e ->
+                            notifications.notify(NotifyCategories.ERRORS, "Telegram approval prompt failed", e.message?.take(160) ?: "unknown error", 1, "tgp:${task.id}")
+                        }
+                    }
                 } else {
                     botManagerProvider().publishTaskReply(draftSaved)
                     db.queueDao().update(draftSaved.copy(status = "COMPLETED", finishedAt = System.currentTimeMillis(), error = null))

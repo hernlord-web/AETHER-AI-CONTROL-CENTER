@@ -7,6 +7,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -20,7 +21,24 @@ import com.aether.controlcenter.ui.vm.StudioViewModel
 import java.util.UUID
 
 @Composable
-fun AiStudioScreen(vm: StudioViewModel, onOpenModels: () -> Unit, onOpenApiProviders: () -> Unit = {}) {
+fun AiStudioScreen(vm: StudioViewModel, chatVm: com.aether.controlcenter.ui.vm.ChatViewModel? = null, onOpenModels: () -> Unit, onOpenApiProviders: () -> Unit = {}) {
+    var studioTab by remember { mutableStateOf(0) }
+    if (chatVm != null) {
+        Column(Modifier.fillMaxSize()) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(selected = studioTab == 0, onClick = { studioTab = 0 }, label = { Text("Single Prompt") }, modifier = Modifier.testTag("studio_tab_prompt"))
+                FilterChip(selected = studioTab == 1, onClick = { studioTab = 1 }, label = { Text("Chat") }, modifier = Modifier.testTag("studio_tab_chat"))
+            }
+            if (studioTab == 1) AiChatScreen(chatVm, vm, onOpenModels = onOpenModels)
+            else AiStudioPromptTab(vm, onOpenModels, onOpenApiProviders)
+        }
+    } else {
+        AiStudioPromptTab(vm, onOpenModels, onOpenApiProviders)
+    }
+}
+
+@Composable
+private fun AiStudioPromptTab(vm: StudioViewModel, onOpenModels: () -> Unit, onOpenApiProviders: () -> Unit = {}) {
     val models by vm.models.collectAsState()
     val engine by vm.engine.collectAsState()
     val personas by vm.personas.collectAsState()
