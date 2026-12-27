@@ -14,6 +14,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
+import com.aether.controlcenter.ui.theme.isRobolectricRuntime
+import com.aether.controlcenter.ui.theme.rememberReduceMotion
 import kotlinx.coroutines.isActive
 import kotlin.math.*
 
@@ -45,6 +47,9 @@ private fun pointInPoly(lon: Double, lat: Double, poly: List<Pair<Double, Double
 }
 
 private data class SphereDot(val lat: Double, val lon: Double)
+
+/** ~30 fps for the idle drift: 33 ms expressed in withFrameNanos time units (nanoseconds). */
+private const val IDLE_FRAME_NANOS = 33_000_000L
 
 internal fun computeLandDotsForTest(): Int = LAND_DOTS.size
 
@@ -107,34 +112,46 @@ fun WhalepunkGlobe(
     accentColor: Color = Color(0xFF38C6B4),
     centerToken: Int = 0
 ) {
-    // Yaw starts centered roughly on user's longitude; auto-drifts westward slowly
+    // Yaw starts centered roughly on user's longitude; auto-drifts westward slowly.
+    // All motion lives in state that is read only inside the Canvas draw lambda, so a frame costs a
+    // redraw of the globe area - never a recomposition or relayout of the screen around it.
     var yaw by remember { mutableFloatStateOf((-longitude).toFloat()) }
     var pitch by remember { mutableFloatStateOf((-latitude).toFloat().coerceIn(-55f, 55f)) }
     var velocityYaw by remember { mutableFloatStateOf(0f) }
     var dragging by remember { mutableStateOf(false) }
-    var pulse by remember { mutableFloatStateOf(0f) }
+    val pulseState = remember { mutableFloatStateOf(0f) }
+    val reduceMotion = rememberReduceMotion()
+    // Bumped whenever a parked clock (Reduce Motion) should start again.
+    var clockGeneration by remember { mutableIntStateOf(0) }
     LaunchedEffect(centerToken, latitude, longitude) {
         yaw = ((-longitude) % 360.0).toFloat()
         pitch = (-latitude).coerceIn(-55.0, 55.0).toFloat()
         velocityYaw = 0f
     }
 
-    LaunchedEffect(Unit) {
-        if (com.aether.controlcenter.ui.theme.isRobolectricRuntime()) return@LaunchedEffect
-        var last = System.nanoTime()
+    // The clock runs while the globe is moving: dragging and inertia use the display refresh rate,
+    // the slow idle drift is capped at ~30 fps. When Reduce Motion is on the clock parks as soon as
+    // dragging/inertia stop (a drag or turning Reduce Motion off restarts it via clockGeneration).
+    LaunchedEffect(clockGeneration, reduceMotion.value) {
+        if (isRobolectricRuntime()) return@LaunchedEffect
+        var last = 0L
+        var lastDraw = 0L
         while (isActive) {
-            withFrameNanos { now ->
-                val dt = ((now - last).coerceIn(0L, 50_000_000L) / 1e9f)
-                last = now
-                pulse += dt
-                if (!dragging) {
-                    if (abs(velocityYaw) > 0.02f) {
-                        yaw += velocityYaw * dt
-                        velocityYaw *= exp(-3.2f * dt)
-                    } else {
-                        yaw += 4.2f * dt
-                    }
-                    yaw = ((yaw % 360f) + 360f) % 360f
+            val now = withFrameNanos { it }
+            if (last == 0L) { last = now; continue }
+            val dt = (now - last).coerceIn(0L, 50_000_000L) / 1_000_000_000f
+            last = now
+            val interactive = dragging || abs(velocityYaw) > 0.02f
+            if (!interactive && now - lastDraw < IDLE_FRAME_NANOS) continue
+            if (reduceMotion.value && !interactive) break
+            lastDraw = now
+            pulseState.floatValue = (pulseState.floatValue + dt) % 1f
+            if (!dragging) {
+                if (interactive) {
+                    yaw = ((yaw + velocityYaw * dt) % 360f + 360f) % 360f
+                    velocityYaw *= exp(-3.2f * dt)
+                } else {
+                    yaw = ((yaw + 4.2f * dt) % 360f + 360f) % 360f
                 }
             }
         }
@@ -149,7 +166,7 @@ fun WhalepunkGlobe(
     Box(
         modifier = modifier.testTag("whalepunk_globe").pointerInput(Unit) {
             detectDragGestures(
-                onDragStart = { dragging = true; velocityYaw = 0f },
+                onDragStart = { dragging = true; velocityYaw = 0f; clockGeneration++ },
                 onDragEnd = { dragging = false },
                 onDragCancel = { dragging = false },
                 onDrag = { change, dragAmount ->
@@ -290,7 +307,7 @@ fun WhalepunkGlobe(
                 val tx = cx + tv.x * radius
                 val ty = cy + tv.y * radius
                 val visAlpha = (tv.z + 0.2f).coerceIn(0.2f, 1f)
-                val p = (pulse * 1.3f) % 1f
+                val p = (pulseState.floatValue * 1.3f) % 1f
                 drawCircle(color = Color(0xFFFF6A3D).copy(alpha = (1f - p) * 0.85f * visAlpha), radius = 8f + p * 30f, center = Offset(tx, ty), style = Stroke(width = 2f))
                 drawCircle(color = Color(0xFFFFB347).copy(alpha = visAlpha), radius = 6.5f, center = Offset(tx, ty))
                 drawCircle(color = Color.White, radius = 2.5f, center = Offset(tx, ty))
@@ -301,7 +318,7 @@ fun WhalepunkGlobe(
             }
 
             // Cyberpunk scan arc rotating on bezel
-            val arcAngle = (pulse * 40f) % 360f
+            val arcAngle = (pulseState.floatValue * 40f) % 360f
             rotate(degrees = arcAngle, pivot = center) {
                 drawArc(
                     color = accentColor.copy(alpha = 0.65f),

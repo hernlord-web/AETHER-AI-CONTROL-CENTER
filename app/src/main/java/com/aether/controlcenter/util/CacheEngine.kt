@@ -18,9 +18,24 @@ class CacheEngine(private val rootDir: File, private val maxDiskBytes: Long = 64
 
     private data class MemItem(val value: String, val expiresAt: Long, val size: Long, val etag: String, val lastModified: String)
 
-    private val mem = object : LinkedHashMap<String, MemItem>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, MemItem>?): Boolean = size > maxMemEntries
+    /** Soft cap on the bytes held in the in-memory tier. Responses (web pages, JSON) can be 100 KB+,
+     *  so an entry count alone would let a few dozen large payloads pin megabytes of heap. */
+    private val maxMemBytes: Long = 4L * 1024 * 1024
+
+    private val mem = LinkedHashMap<String, MemItem>(64, 0.75f, true)
+
+    /** Running byte total of the in-memory tier (guarded by [mem]). */
+    private var memBytes: Long = 0L
+
+    /** Evicts least-recently-used entries until both the entry cap and the byte budget hold. */
+    private fun trimMem() {
+        val it = mem.entries.iterator()
+        while (it.hasNext() && (mem.size > maxMemEntries || memBytes > maxMemBytes)) {
+            memBytes -= it.next().value.size
+            it.remove()
+        }
     }
+
     private val hits = AtomicLong(0)
     private val misses = AtomicLong(0)
 
@@ -37,7 +52,7 @@ class CacheEngine(private val rootDir: File, private val maxDiskBytes: Long = 64
         val m = mem[h]
         if (m != null) {
             if (m.expiresAt > now) { hits.incrementAndGet(); return m.value }
-            mem.remove(h)
+            mem.remove(h)?.let { memBytes -= it.size }
         }
         val f = diskFile(h)
         if (!f.exists()) { misses.incrementAndGet(); return null }
@@ -56,7 +71,9 @@ class CacheEngine(private val rootDir: File, private val maxDiskBytes: Long = 64
             bb.get(bodyBytes)
             if (exp <= now) { f.delete(); misses.incrementAndGet(); return null }
             val text = String(bodyBytes, Charsets.UTF_8)
-            mem[h] = MemItem(text, exp, bytes.size.toLong(), etag, lm)
+            mem.put(h, MemItem(text, exp, bytes.size.toLong(), etag, lm))?.let { memBytes -= it.size }
+            memBytes += bytes.size.toLong()
+            trimMem()
             hits.incrementAndGet()
             text
         }.getOrElse {
@@ -73,7 +90,12 @@ class CacheEngine(private val rootDir: File, private val maxDiskBytes: Long = 64
         val body = value.toByteArray(Charsets.UTF_8)
         val meta = "$exp\n${etag.take(200).replace("\n", "")}\n${lastModified.take(200).replace("\n", "")}".toByteArray(Charsets.UTF_8)
         synchronized(mem) {
-            mem[h] = MemItem(value, exp, (4 + meta.size + body.size).toLong(), etag, lastModified)
+            // Never pin an oversized payload in RAM; it is still written to disk below.
+            if (body.size <= maxMemBytes) {
+                mem.put(h, MemItem(value, exp, body.size.toLong(), etag, lastModified))?.let { memBytes -= it.size }
+                memBytes += body.size.toLong()
+                trimMem()
+            }
         }
         runCatching {
             rootDir.mkdirs()
@@ -89,8 +111,20 @@ class CacheEngine(private val rootDir: File, private val maxDiskBytes: Long = 64
 
     private fun keyHash(namespace: String, key: String) = keyOf(namespace, key)
 
+    /** Drops the in-memory tier (the disk tier is untouched) — called when the process is backgrounded
+     *  or the system reports memory pressure. */
+    fun trimMemory() {
+        synchronized(mem) { mem.clear(); memBytes = 0L }
+    }
+
+    /** Bytes currently held in the in-memory tier (test/diagnostics). */
+    internal fun memoryBytes(): Long = synchronized(mem) { memBytes }
+
+    /** Entries currently held in the in-memory tier (test/diagnostics). */
+    internal fun memoryEntries(): Int = synchronized(mem) { mem.size }
+
     fun clearAll(): Long {
-        synchronized(mem) { mem.clear() }
+        synchronized(mem) { mem.clear(); memBytes = 0L }
         var freed = 0L
         rootDir.listFiles()?.forEach { if (it.isFile && it.delete()) freed += it.length() }
         runCatching { (rootDir.parentFile?.let { File(it, "aether_engine_cache") }) }

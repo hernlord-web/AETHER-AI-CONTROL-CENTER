@@ -113,4 +113,17 @@ class AetherApplication : Application() {
         graph = AppGraph(this)
         graph.initializeAsync()
     }
+
+    /** Release the in-memory response cache under memory pressure; entries stay on disk. */
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_UI_HIDDEN) {
+            runCatching { graph.cacheEngine.trimMemory() }
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        runCatching { graph.cacheEngine.trimMemory() }
+    }
 }

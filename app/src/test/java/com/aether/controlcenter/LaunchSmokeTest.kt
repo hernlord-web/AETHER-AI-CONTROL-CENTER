@@ -27,6 +27,11 @@ class LaunchSmokeTest {
         controller.pause().resume()
         Thread.sleep(1000)
         assertFalse(a.isDestroyed)
+        // Tear the Activity down inside the test and flush the composition's pending snapshot
+        // writes: otherwise they stay in the global snapshot and the next Compose UI test in
+        // this JVM hangs in waitForIdle() (AppNotIdleException). See ComposeTestSupport.kt.
+        controller.pause().stop().destroy()
+        flushPendingSnapshotApplyNotifications()
         println("MAIN ACTIVITY LAUNCH OK")
     }
 

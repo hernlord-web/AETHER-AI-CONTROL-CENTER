@@ -1,3 +1,30 @@
+# AETHER AI Control Center v1.6.0
+
+Motion and memory release: every continuous animation now runs on real time instead of fixed ticks, decorative motion pauses when the system asks for it or when the screen is hidden, the glass/press/pulse effects redraw only what moves, and the in-memory caches and offscreen WebViews are bounded.
+
+## Animation timing
+- **Power button pulse** is driven by elapsed frame time (`withFrameNanos`) instead of a fixed 32 ms tick: the ring completes exactly every 1.9 s on any panel (60/90/120 Hz), and the phase is clamped after long pauses so it never jumps on resume.
+- **Liquid aurora backdrop** runs at ~30 fps (it is a slow, 28 s glow) and computes its four glows in the draw phase only — no per-frame recomposition and no per-frame object allocations. Its phase is time-based, so the speed is identical on every display.
+- **Whalepunk globe** spins at display rate while dragged/inertia, and its slow idle drift is capped at ~30 fps.
+- **Liquid glass press lens** runs at full display rate for the first 260 ms of spring motion and at ~30 fps for the faint tail, so an underdamped spring no longer keeps a 120 Hz screen redrawing.
+- **Jelly buttons** (all Primary/Secondary/Danger/Icon/Text buttons) use Compose's sampled press state with two settled springs instead of a per-button interaction collector coroutine — no ticker while idle.
+
+## Respect for the system Reduce Motion switch
+- New `rememberReduceMotion()` reads the system animator duration scale (`0` = Android 13+ "Remove animations" or Developer options "Animator duration scale: Off").
+- With it on, the aurora backdrop and the power-button pulse sit still; the globe stops drifting and only reacts while you drag it.
+
+## Memory efficiency
+- **Power button** is split into static and moving layers: the aura, gradient and rim are built once per colour/size in `drawWithCache`, and each frame only changes a 2D transform matrix (no Canvas lambda re-creation, no allocations).
+- **Response cache** (`CacheEngine`) now has a 4 MB byte budget for its RAM tier in addition to the 256-entry cap, never pins a single payload over that budget in RAM (it still goes to disk), and drops its RAM tier on `onTrimMemory` / `onLowMemory`.
+- **Offscreen WebView renderer** ignores images (`blockNetworkImage`) and fully detaches (`removeAllViews` + `destroy`) the WebView as soon as the HTML has been read.
+
+## Tests
+- New `PowerButtonTest` (Compose UI): START / ON / connecting labels, taps delivered in every state including "tap to cancel" while connecting.
+- New `MemoryBudgetTest`: RAM tier stays under its byte budget while evicted entries are still served from disk; `trimMemory()` drops RAM and keeps disk entries.
+- `LaunchSmokeTest` now destroys its `MainActivity` and flushes pending Compose snapshot notifications (`ComposeTestSupport.kt`) instead of leaking them into the shared Robolectric JVM: a pending IME write left behind made the next Compose UI test (`PowerButtonTest`) hang in `waitForIdle()` with `AppNotIdleException`.
+
+---
+
 # AETHER AI Control Center v1.5.0
 
 VPN reliability release: the System VPN is now a real, always-cancellable TUN tunnel behind the engine, the exit country is enforced (and verified) instead of silently ignored, and Proxy mode is demoted to a secondary option inside Connection settings.

@@ -27,6 +27,8 @@ object HeadlessWebViewChecker {
                     fun cleanup() {
                         runCatching { webView.stopLoading() }
                         runCatching { webView.loadUrl("about:blank") }
+                        runCatching { webView.removeAllViews() }
+                        // Free the renderer and the C++ side of the WebView right away.
                         runCatching { webView.destroy() }
                     }
                     cont.invokeOnCancellation { handler.post { cleanup() } }
@@ -36,6 +38,10 @@ object HeadlessWebViewChecker {
                         cleanup()
                         if (cont.isActive) cont.resume(value)
                     }
+                    // Only the live DOM is needed: images are not downloaded, which cuts megabytes of
+                    // decode buffers per page. (Each offscreen instance hosts a full Chromium renderer,
+                    // so it is destroyed immediately after the HTML has been read.)
+                    runCatching { webView.settings.blockNetworkImage = true }
                     webView.settings.javaScriptEnabled = true
                     webView.settings.domStorageEnabled = true
                     webView.settings.loadWithOverviewMode = true

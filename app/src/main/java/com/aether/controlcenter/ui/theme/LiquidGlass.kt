@@ -26,6 +26,8 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.max
@@ -390,18 +392,26 @@ fun Modifier.liquidGlass(
     val frameState = remember { mutableStateOf(GlassFrame()) }
     val scope = rememberCoroutineScope()
     val animJob = remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    // Last frame time while the press spring is visibly active (nanos) -> end-of-spring taper.
+    val lastActive = remember { longArrayOf(0L) }
 
     fun ensureTicker() {
         if (animJob.value?.isActive == true) return
         animJob.value = scope.launch {
-            var last = System.nanoTime()
+            var last = 0L
+            var lastTick = 0L
             while (isActive) {
-                withFrameNanos { now ->
-                    val dt = ((now - last).coerceIn(1_000_000L, 50_000_000L) / 1_000_000_000.0)
-                    last = now
-                    val f = pressPhysics.advance(dt)
-                    frameState.value = f
-                }
+                val now = withFrameNanos { it }
+                if (last == 0L) { last = now; lastTick = now; continue }
+                // Full display rate for the first BURST_NANOS of spring motion; after that only the
+                // faint tail of the underdamped spring is left, so step and draw at ~30 fps.
+                val dt = ((now - last).coerceIn(1_000_000L, 50_000_000L) / 1_000_000_000.0)
+                last = now
+                val during = now - lastActive[0] < BURST_NANOS
+                if (!during && now - lastTick < SETTLE_FRAME_NANOS) continue
+                lastTick = now
+                frameState.value = pressPhysics.advance(dt)
+                lastActive[0] = now
                 if (!pressPhysics.moving) break
             }
         }
@@ -489,44 +499,75 @@ fun Modifier.liquidGlass(
     }
 }
 
+/** How long after the last visible press motion the glass runs at full display rate. */
+private const val BURST_NANOS = 260_000_000L
+/** ~30 fps for the barely-visible tail of the underdamped spring. */
+private const val SETTLE_FRAME_NANOS = 33_000_000L
+
 private object MaterialThemeColorHolder {
     @Composable fun surface(): Color = androidx.compose.material3.MaterialTheme.colorScheme.surface
 }
 
-/** Animated liquid aurora / sand-dune caustic backdrop placed behind transparent glass surfaces. */
+/** Frames per full aurora cycle at 60 fps. The backdrop animates at ~30 fps: it is a slow, soft glow, so
+ *  halving the frame rate is visually indistinguishable while halving GPU cost and battery drain.
+ *  All geometry is computed in draw phase (no per-frame recomposition, no per-frame allocations). */
+private const val BACKDROP_DURATION_MS = 28_000
+private const val BACKDROP_FPS = 30
+
+/** Animated liquid aurora / sand-dune caustic backdrop placed behind transparent glass surfaces.
+ *  Sits still (single static frame) when the system Reduce Motion setting is on. */
 @Composable
 fun LiquidBackdrop(modifier: Modifier = Modifier, dark: Boolean = true) {
     val glass = LocalLiquidGlass.current
+    val base = if (dark) Color(0xFF0B0E13) else Color(0xFFEFF3F8)
     if (!glass.enabled) {
         androidx.compose.foundation.Canvas(modifier.background(if (dark) Color(0xFF101216) else Color(0xFFF4F6FA))) {}
         return
     }
     if (isRobolectricRuntime()) {
-        androidx.compose.foundation.Canvas(modifier.fillMaxSize().background(if (dark) Color(0xFF0B0E13) else Color(0xFFEFF3F8))) {}
+        androidx.compose.foundation.Canvas(modifier.fillMaxSize().background(base)) {}
         return
     }
-    val transition = androidx.compose.animation.core.rememberInfiniteTransition(label = "liquidBackdrop")
-    val phase by transition.animateFloat(
-        initialValue = 0f, targetValue = (2f * Math.PI).toFloat(),
-        animationSpec = androidx.compose.animation.core.infiniteRepeatable(
-            animation = androidx.compose.animation.core.tween(28000, easing = androidx.compose.animation.core.LinearEasing)
-        ), label = "phase"
-    )
     val accent = glass.accent
-    androidx.compose.foundation.Canvas(modifier.fillMaxSize().background(if (dark) Color(0xFF0B0E13) else Color(0xFFEFF3F8))) {
-        val w = size.width
-        val h = size.height
-        val pts: List<Triple<Float, Float, Color>> = listOf(
-            Triple(w * (0.2f + 0.15f * sin(phase)), h * (0.18f + 0.08f * cos(phase)), accent.copy(alpha = if (dark) 0.30f else 0.28f)),
-            Triple(w * (0.85f - 0.18f * cos(phase * 0.8f)), h * (0.42f + 0.14f * sin(phase * 0.7f)), Color(0xFF6A5CFF).copy(alpha = if (dark) 0.25f else 0.24f)),
-            Triple(w * (0.3f + 0.25f * sin(phase * 0.6f + 1.2f)), h * (0.88f - 0.12f * cos(phase)), Color(0xFFF2A65A).copy(alpha = if (dark) 0.20f else 0.22f)),
-            Triple(w * (0.7f + 0.1f * cos(phase)), h * (0.75f + 0.1f * sin(phase)), Color(0xFF19C6B3).copy(alpha = if (dark) 0.22f else 0.25f))
-        )
-        for ((cx, cy, col) in pts) {
-            drawCircle(
-                brush = Brush.radialGradient(listOf(col, Color.Transparent), center = Offset(cx, cy), radius = w * 0.85f),
-                radius = w * 0.85f, center = Offset(cx, cy)
-            )
+    // Phase in radians (0..2π). Read only inside the draw lambda, so a frame only redraws the canvas.
+    val phaseState = remember { mutableFloatStateOf(0f) }
+    val toneA = remember(accent, dark) { accent.copy(alpha = if (dark) 0.30f else 0.28f) }
+    val toneB = remember(dark) { Color(0xFF6A5CFF).copy(alpha = if (dark) 0.25f else 0.24f) }
+    val toneC = remember(dark) { Color(0xFFF2A65A).copy(alpha = if (dark) 0.20f else 0.22f) }
+    val toneD = remember(dark) { Color(0xFF19C6B3).copy(alpha = if (dark) 0.22f else 0.25f) }
+    val radiansPerNs = (2.0 * PI / (BACKDROP_DURATION_MS * 1_000_000.0)).toFloat()
+    val fullTurn = (2.0 * PI).toFloat()
+    val reduceMotion = rememberReduceMotion()
+    LaunchedEffect(reduceMotion.value) {
+        if (reduceMotion.value) return@LaunchedEffect
+        var lastTick = 0L
+        val tickNs = 1_000_000_000L / BACKDROP_FPS
+        while (isActive) {
+            withFrameNanos { now ->
+                if (lastTick == 0L) {
+                    lastTick = now
+                } else if (now - lastTick >= tickNs) {
+                    // Clamp long pauses (screen off) so the aurora never jumps after resume.
+                    val elapsedNs = (now - lastTick).coerceAtMost(250_000_000L)
+                    lastTick = now
+                    phaseState.floatValue = (phaseState.floatValue + elapsedNs * radiansPerNs) % fullTurn
+                }
+            }
         }
     }
+    androidx.compose.foundation.Canvas(modifier.fillMaxSize().background(base)) {
+        val w = size.width
+        val h = size.height
+        val phase = phaseState.floatValue
+        val radius = w * 0.85f
+        drawGlow(toneA, w * (0.2f + 0.15f * sin(phase)), h * (0.18f + 0.08f * cos(phase)), radius)
+        drawGlow(toneB, w * (0.85f - 0.18f * cos(phase * 0.8f)), h * (0.42f + 0.14f * sin(phase * 0.7f)), radius)
+        drawGlow(toneC, w * (0.3f + 0.25f * sin(phase * 0.6f + 1.2f)), h * (0.88f - 0.12f * cos(phase)), radius)
+        drawGlow(toneD, w * (0.7f + 0.1f * cos(phase)), h * (0.75f + 0.1f * sin(phase)), radius)
+    }
+}
+
+private fun DrawScope.drawGlow(color: Color, cx: Float, cy: Float, radius: Float) {
+    val center = Offset(cx, cy)
+    drawCircle(brush = Brush.radialGradient(listOf(color, Color.Transparent), center = center, radius = radius), radius = radius, center = center)
 }
