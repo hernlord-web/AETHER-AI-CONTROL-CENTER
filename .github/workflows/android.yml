@@ -54,7 +54,17 @@ jobs:
         env:
           LLAMA_SRC_DIR: ${{ github.workspace }}/.deps/llama.cpp
           CMAKE_BUILD_PARALLEL_LEVEL: '4'
-        run: bash ./gradlew :app:testDebugUnitTest --stacktrace --max-workers=4 -Dorg.gradle.jvmargs='-Xmx4096m -Dfile.encoding=UTF-8'
+        run: |
+          # Maven Central occasionally answers 429 (Too Many Requests) for a cold dependency download on shared
+          # runners; the Gradle cache keeps whatever already resolved, so retrying the same command is enough.
+          for attempt in 1 2 3; do
+            echo "Unit test attempt $attempt"
+            if bash ./gradlew :app:testDebugUnitTest --stacktrace --max-workers=4 -Dorg.gradle.jvmargs='-Xmx4096m -Dfile.encoding=UTF-8'; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then sleep $((attempt * 20)); fi
+          done
+          exit 1
 
       - name: Prepare release keystore (repo secrets or bundled release key)
         env:
