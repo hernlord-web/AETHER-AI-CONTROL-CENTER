@@ -12,6 +12,8 @@ import com.aether.controlcenter.network.ProxySourceMode
 import com.aether.controlcenter.network.TimezoneSpoofer
 import com.aether.controlcenter.util.appJson
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.coroutines.launch
@@ -41,6 +43,10 @@ class VpnFrontViewModel(private val graphRef: AppGraph) : BaseVm(graphRef) {
     /** True while a Proxy-Only connect attempt is in flight (SOCKS5 path). */
     private val _proxyBusy = MutableStateFlow(false)
     val proxyBusy: StateFlow<Boolean> = _proxyBusy
+
+    /** True while Proxy-Only mode (local SOCKS5, no System VPN) is active — separate from the VPN state. */
+    private val _proxyActive = MutableStateFlow(false)
+    val proxyActive: StateFlow<Boolean> = _proxyActive
 
     private val _ipChecking = MutableStateFlow(false)
     val ipChecking: StateFlow<Boolean> = _ipChecking
@@ -132,11 +138,13 @@ class VpnFrontViewModel(private val graphRef: AppGraph) : BaseVm(graphRef) {
     fun stopAllAndVpn() {
         vpnGen++
         proxyGen++
+        cancelPendingVpn()
         runCatching { AetherVpnService.stopService(graphRef.publicContext) }
         runCatching { graphRef.multiEngine.emergencyStopAllSync() }
         runCatching { graphRef.timezoneSpoofer.onTunnelStopped() }
         _vpnBusy.value = false
         _proxyBusy.value = false
+        _proxyActive.value = false
         _busyEngine.value = null
         viewModelScope.launch {
             runCatching { graphRef.xrayProcess.stop() }
@@ -161,6 +169,9 @@ class VpnFrontViewModel(private val graphRef: AppGraph) : BaseVm(graphRef) {
         vpnGen++
         _vpnBusy.value = false
         _vpnPending.value = null
+        cancelPendingVpn()
+        // Stopping the VPN tears down every managed engine, so a Proxy-Only session cannot survive it.
+        _proxyActive.value = false
         runCatching { AetherVpnService.stopService(graphRef.publicContext) }
         runCatching { graphRef.multiEngine.emergencyStopAllSync() }
         runCatching { graphRef.timezoneSpoofer.onTunnelStopped() }
@@ -175,7 +186,7 @@ class VpnFrontViewModel(private val graphRef: AppGraph) : BaseVm(graphRef) {
 
     /** Proxy-mode switch. Toggles ONLY Proxy-Only mode (local SOCKS5, no System VPN). */
     fun toggleProxyMode() {
-        val proxyOn = proxyBusy.value || engineStates.value.values.any { it.running || it.starting }
+        val proxyOn = _proxyActive.value || proxyBusy.value
         if (proxyOn) stopProxyNow() else connectProxy(_selectedEngine.value)
     }
 
@@ -183,6 +194,7 @@ class VpnFrontViewModel(private val graphRef: AppGraph) : BaseVm(graphRef) {
     fun stopProxyNow() {
         proxyGen++
         _proxyBusy.value = false
+        _proxyActive.value = false
         _busyEngine.value = null
         runCatching { graphRef.multiEngine.emergencyStopAllSync() }
         runCatching { graphRef.timezoneSpoofer.onTunnelStopped() }
@@ -246,6 +258,7 @@ class VpnFrontViewModel(private val graphRef: AppGraph) : BaseVm(graphRef) {
                 val r = graph.multiEngine.start(engine, opts)
                 if (gen != proxyGen) return@launch
                 r.onSuccess { st ->
+                    _proxyActive.value = true
                     graph.networkManager.setManualAppProxyHostPort("127.0.0.1:${st.socksPort}")
                     show("${engine.title} SOCKS5 verified on 127.0.0.1:${st.socksPort}")
                     checkIp(force = true)
@@ -274,9 +287,13 @@ class VpnFrontViewModel(private val graphRef: AppGraph) : BaseVm(graphRef) {
         if (p != null) startVpnNow(p.first, p.second)
     }
 
+    /** The in-flight System-VPN connect job; cancelled by stopVpnNow()/stopAllAndVpn() for an instant stop. */
+    private var vpnConnectJob: Job? = null
+
     private fun startVpnNow(engine: EngineId, opts: EngineOptions) {
         val gen = ++vpnGen
-        viewModelScope.launch {
+        vpnConnectJob?.cancel()
+        vpnConnectJob = viewModelScope.launch {
             _vpnBusy.value = true
             _busyEngine.value = engine.key
             try {
@@ -287,10 +304,17 @@ class VpnFrontViewModel(private val graphRef: AppGraph) : BaseVm(graphRef) {
                     show("${engine.title} System VPN active • exit ${st.exitIp} (${st.exitCountry})")
                     checkIp(force = true)
                 }.onFailure { if (it.message != "Stopped by user") show("${engine.title} VPN failed: ${it.message?.take(140)}") }
+            } catch (e: CancellationException) {
+                throw e
             } finally {
                 if (gen == vpnGen) { _vpnBusy.value = false; _busyEngine.value = null }
             }
         }
+    }
+
+    private fun cancelPendingVpn() {
+        vpnConnectJob?.cancel()
+        vpnConnectJob = null
     }
 
     fun stopEngine(engine: EngineId) {
@@ -309,7 +333,7 @@ class VpnFrontViewModel(private val graphRef: AppGraph) : BaseVm(graphRef) {
         }
         if (_busyEngine.value == "stop_all" || _busyEngine.value == "auto_best") _busyEngine.value = null
         val anyReal = engineStates.value.values.any { it.running }
-        if (!anyReal) _proxyBusy.value = false
+        if (!anyReal) { _proxyBusy.value = false; _proxyActive.value = false }
     }
 
     /**

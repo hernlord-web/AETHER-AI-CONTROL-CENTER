@@ -160,11 +160,12 @@ object TorRuntime {
             appendLine("KeepalivePeriod 30")
             appendLine("ClientUseIPv4 1")
             appendLine("ClientUseIPv6 1")
-            // Exit location: ExitNodes {CC} makes Tor only build circuits whose exit is in that country.
+            // Exit location: ExitNodes {CC} + StrictNodes 1 — Tor REFUSES circuits whose exit is outside that
+            // country (StrictNodes 0 only made it a preference, so the exit country silently stayed random).
             val en = exitNodes.trim()
             if (en.isNotEmpty()) {
                 appendLine("ExitNodes $en")
-                appendLine("StrictNodes 0")
+                appendLine("StrictNodes 1")
             }
             if (bridges.isEmpty()) {
                 if (upstreamSocks.isNotBlank()) appendLine("Socks5Proxy ${upstreamHostPort(upstreamSocks)}")

@@ -79,7 +79,8 @@ fun JellyPowerButton(
                 .size(190.dp)
                 .scale(scaleX.value, scaleY.value)
                 .testTag(testTagName)
-                .clickable(enabled = enabled && !busy, interactionSource = pressSource, indication = null) { onClick() },
+                // Clickable even while busy (CONNECTING…): a tap must always be able to cancel a slow connect.
+                .clickable(enabled = enabled, interactionSource = pressSource, indication = null) { onClick() },
             contentAlignment = Alignment.Center
         ) {
             Canvas(Modifier.fillMaxSize()) {

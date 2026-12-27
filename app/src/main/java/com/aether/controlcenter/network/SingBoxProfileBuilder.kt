@@ -16,7 +16,15 @@ import java.nio.charset.StandardCharsets
  */
 object SingBoxProfileBuilder {
 
-    data class ParsedProfile(val outbound: JSONObject, val isWireGuard: Boolean = false)
+    data class ParsedProfile(val outbound: JSONObject, val isWireGuard: Boolean = false, val name: String = "")
+
+    /** Decoded `#fragment` remark of a share link (the human name that usually carries the country, e.g. "DE-1"). */
+    private fun fragmentOf(raw: String): String {
+        val idx = raw.indexOf('#')
+        if (idx < 0) return ""
+        val f = raw.substring(idx + 1).trim()
+        return runCatching { URLDecoder.decode(f, "UTF-8") }.getOrDefault(f)
+    }
 
     fun parseHostPort(raw: String, defaultPort: Int): Pair<String, Int> {
         val s = raw.trim().removePrefix("[").removeSuffix("]")
@@ -107,7 +115,7 @@ object SingBoxProfileBuilder {
             require(obj.has("type")) { "Outbound JSON must contain \"type\"" }
             val tag = obj.optString("tag").ifBlank { "proxy" }
             obj.put("tag", tag)
-            return ParsedProfile(obj, obj.optString("type") == "wireguard")
+            return ParsedProfile(obj, obj.optString("type") == "wireguard", tag)
         }
 
         val scheme = lower.substringBefore("://")
@@ -137,7 +145,7 @@ object SingBoxProfileBuilder {
                 }
                 val out = JSONObject().put("type", "shadowsocks").put("server", host).put("server_port", port)
                     .put("method", method.ifBlank { "aes-256-gcm" }).put("password", pass)
-                ParsedProfile(out)
+                ParsedProfile(out, name = fragmentOf(raw))
             }
 
             "vmess" -> {
@@ -162,7 +170,7 @@ object SingBoxProfileBuilder {
                 } else if (net == "grpc") {
                     out.put("transport", JSONObject().put("type", "grpc").put("service_name", j.optString("path")))
                 }
-                ParsedProfile(out)
+                ParsedProfile(out, name = j.optString("ps"))
             }
 
             "vless", "trojan" -> {
@@ -187,7 +195,7 @@ object SingBoxProfileBuilder {
                     p["tls"] == "tls" -> out.put("tls", tlsObject(sni, allowInsecure(p)))
                 }
                 transportFromParams(p)?.let { out.put("transport", it) }
-                ParsedProfile(out)
+                ParsedProfile(out, name = fragmentOf(raw))
             }
 
             "hysteria2", "hy2" -> {
@@ -205,7 +213,7 @@ object SingBoxProfileBuilder {
                 if (obfs.isNotBlank() && !obfs.equals("none", true) && obfsPass.isNotBlank()) {
                     out.put("obfs", JSONObject().put("type", obfs).put("password", obfsPass))
                 }
-                ParsedProfile(out)
+                ParsedProfile(out, name = fragmentOf(raw))
             }
 
             "tuic" -> {
@@ -221,7 +229,7 @@ object SingBoxProfileBuilder {
                     .apply { if (pwd.isNotEmpty()) put("password", pwd) }
                     .put("congestion_control", p["congestion_control"]?.ifBlank { null } ?: "bbr")
                     .put("tls", tlsObject(p["sni"]?.ifBlank { null } ?: host, allowInsecure(p)).put("alpn", JSONArray().put("h3")))
-                ParsedProfile(out)
+                ParsedProfile(out, name = fragmentOf(raw))
             }
 
             "anytls" -> {
@@ -233,7 +241,7 @@ object SingBoxProfileBuilder {
                 val out = JSONObject().put("type", "anytls").put("server", host).put("server_port", port)
                     .put("password", password)
                     .put("tls", tlsObject(p["sni"]?.ifBlank { p["peer"] } ?: host, allowInsecure(p)))
-                ParsedProfile(out)
+                ParsedProfile(out, name = fragmentOf(raw))
             }
 
             "ssh" -> {
@@ -245,7 +253,7 @@ object SingBoxProfileBuilder {
                 val pwd = (if (ui.contains(':')) ui.substringAfter(':') else defaultPassword)
                 val out = JSONObject().put("type", "ssh").put("server", host).put("server_port", port).put("user", user)
                     .apply { if (pwd.isNotBlank()) put("password", pwd) }
-                ParsedProfile(out)
+                ParsedProfile(out, name = fragmentOf(raw))
             }
 
             "wireguard", "wg" -> {
@@ -268,7 +276,7 @@ object SingBoxProfileBuilder {
                     .put("address", JSONArray().apply { addrs.forEach { put(it) } })
                     .put("private_key", priv).put("peers", JSONArray().put(peer))
                 p["mtu"]?.toIntOrNull()?.takeIf { it in 1280..1500 }?.let { ep.put("mtu", it) }
-                ParsedProfile(ep, isWireGuard = true)
+                ParsedProfile(ep, isWireGuard = true, name = fragmentOf(raw))
             }
 
             else -> throw IllegalArgumentException("Unsupported profile scheme '$scheme'. Supported: vless, vmess, trojan, ss, hysteria2/hy2, tuic, anytls, ssh, wireguard/wg (or sing-box JSON).")
@@ -333,12 +341,26 @@ object SingBoxProfileBuilder {
                 }
             } else {
                 var parsed = lines.map { line -> parseLink(line, password) }
-                // Region preference: when a 2-letter country code is chosen, prefer pool nodes whose
-                // name/tag contains it (e.g. "US", "Germany", "DE"), so the exit location changes.
+                // Exit location: when a 2-letter country code is chosen, keep ONLY pool nodes whose
+                // remark/name/tag/server mentions that country (code or known name, e.g. "DE", "Germany").
+                // Previously the filter looked at outbound tags that parseLink never set, so it never matched
+                // and the urltest balancer picked a random node — the exit country never changed.
                 val cc = region.trim().uppercase()
-                if (cc.matches(Regex("^[A-Z]{2}$")) && parsed.size > 1) {
-                    val matched = parsed.filter { p -> p.outbound.optString("tag").uppercase().contains(cc) }
-                    if (matched.isNotEmpty()) parsed = matched
+                if (cc.matches(Regex("^[A-Z]{2}$")) && lines.size > 1) {
+                    val matched = parsed.filter { p ->
+                        val text = listOf(p.name, p.outbound.optString("tag"), p.outbound.optString("server"), p.outbound.optString("server_name"))
+                            .joinToString(" ")
+                        ExitLocCheck.textMatchesCountry(text, cc)
+                    }
+                    if (matched.isNotEmpty()) {
+                        parsed = matched
+                    } else if (trimmed.startsWith("{")) {
+                        // single JSON outbound: nothing to choose
+                    } else {
+                        throw IllegalArgumentException(
+                            "No sing-box profile in the pool matches exit country $cc. Add a link for $cc (e.g. remark \"$cc-1\") or change the exit location."
+                        )
+                    }
                 }
                 assembleFromProfiles(parsed, port, chainUpstream)
             }

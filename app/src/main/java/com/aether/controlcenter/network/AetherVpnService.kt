@@ -56,6 +56,7 @@ class AetherVpnService : VpnService() {
         runCatching { tunFd?.close() }
         tunFd = null
         activeSocksPort = 0
+        unregisterNetworkCallback()
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
     }
 
@@ -68,9 +69,11 @@ class AetherVpnService : VpnService() {
             ACTION_CONNECT -> {
                 val serverName = intent.getStringExtra(EXTRA_SERVER_NAME).orEmpty()
                 val serverIpv4 = intent.getStringExtra(EXTRA_SERVER_IPV4).orEmpty()
-                val dns1 = intent.getStringExtra(EXTRA_DNS1) ?: "1.1.1.1"
-                val dns2 = intent.getStringExtra(EXTRA_DNS2) ?: "1.0.0.1"
+                val dns1 = intent.getStringExtra(EXTRA_DNS1) ?: HevConfig.MAP_DNS_ADDRESS
+                val dns2 = intent.getStringExtra(EXTRA_DNS2) ?: ""
                 val socksPort = intent.getIntExtra(EXTRA_SOCKS_PORT, 10808)
+                val mtu = intent.getIntExtra(EXTRA_MTU, 1500).coerceIn(1280, 9000)
+                instanceAlive = true
                 if (tunFd != null) {
                     if (_state.value.connected && _state.value.serverName == serverName && socksPort == activeSocksPort) {
                         return START_STICKY
@@ -81,7 +84,7 @@ class AetherVpnService : VpnService() {
                 cleaned.set(false)
                 connectJob?.cancel()
                 connectJob = serviceScope.launch {
-                    runCatching { establishTunnel(serverName, serverIpv4, dns1, dns2, socksPort) }
+                    runCatching { establishTunnel(serverName, serverIpv4, dns1, dns2, socksPort, mtu) }
                         .onFailure { e ->
                             if (e !is CancellationException) {
                                 _state.value = VpnUiState(error = e.message ?: "VPN failed")
@@ -97,27 +100,91 @@ class AetherVpnService : VpnService() {
     }
 
     private var activeSocksPort: Int = 0
+    private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
 
-    private suspend fun establishTunnel(serverName: String, serverIpv4: String, dns1: String, dns2: String, socksPort: Int) {
+    /** Keeps the TUN's underlying network in sync with the real (non-VPN) network so traffic resumes after Wi-Fi↔cellular switches. */
+    private fun updateUnderlyingNetworks() {
+        runCatching {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+            val phys = cm.allNetworks.filter { n ->
+                runCatching {
+                    val caps = cm.getNetworkCapabilities(n) ?: return@runCatching false
+                    caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                        caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                }.getOrDefault(false)
+            }
+            setUnderlyingNetworks(if (phys.isEmpty()) null else phys.toTypedArray())
+        }
+    }
+
+    private fun registerNetworkCallback() {
+        if (networkCallback != null) return
+        runCatching {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+            val cb = object : android.net.ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: android.net.Network) { updateUnderlyingNetworks() }
+                override fun onLost(network: android.net.Network) { updateUnderlyingNetworks() }
+                override fun onCapabilitiesChanged(network: android.net.Network, caps: android.net.NetworkCapabilities) { updateUnderlyingNetworks() }
+            }
+            cm.registerDefaultNetworkCallback(cb)
+            networkCallback = cb
+            updateUnderlyingNetworks()
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        runCatching {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+            cm.unregisterNetworkCallback(cb)
+        }
+        runCatching { setUnderlyingNetworks(null) }
+    }
+
+    private suspend fun establishTunnel(serverName: String, serverIpv4: String, dns1: String, dns2: String, socksPort: Int, mtu: Int = 1500) {
         _state.value = VpnUiState(connecting = true, serverName = serverName)
         startAsForeground("Connecting to $serverName…")
 
+        val iranDirect = VpnPrefs.iranBypassEnabled(this)
+        val routeLog: String
         val builder = Builder()
             .setSession("AETHER VPN ($serverName)")
-            .setMtu(1500)
-            .addAddress("198.18.0.1", 32)
-            .addDnsServer(dns1)
-            .addDnsServer(dns2)
-        // Base rule "Iran": when enabled, Iranian IPv4 space is excluded from TUN routes so local
-        // Iranian traffic bypasses the tunnel (and stays direct via the phone's ISP).
-        val iranDirect = VpnPrefs.iranBypassEnabled(this)
-        val routes = if (iranDirect) IranBypass.vpnRoutes(serverIpv4, true, this)
-        else VpnRouteMath.vpnRoutesExcluding(serverIpv4)
-        for ((cidr, prefix) in routes) builder.addRoute(cidr, prefix)
+            .setMtu(mtu)
+            .addAddress(HevConfig.TUN_IPV4, HevConfig.TUN_IPV4_PREFIX)
+        // Full IPv4 default route: every app's traffic enters the TUN and is forwarded to the exit engine's SOCKS5.
+        builder.addRoute("0.0.0.0", 0)
+        // IPv6: give the TUN an address and route ::/0 so IPv6-capable apps are captured by the tunnel too
+        // (hev-socks5-tunnel is dual-stack); without the IPv6 route apps would leak around the VPN.
+        runCatching {
+            builder.addAddress(HevConfig.TUN_IPV6, HevConfig.TUN_IPV6_PREFIX)
+            builder.addRoute("::", 0)
+        }
+        // DNS: apps must use hev's mapped DNS (198.18.0.2) so names are resolved at the exit side.
+        builder.addDnsServer(HevConfig.MAP_DNS_ADDRESS)
+        // Base rule "Iran": on Android 13+ Iranian ranges are excluded from the TUN routes (they go direct via the
+        // ISP); older releases fall back to explicit split routes that leave the same space out.
+        if (Build.VERSION.SDK_INT >= 33) {
+            val excluded = mutableListOf<String>("127.0.0.0/8")
+            if (serverIpv4.isNotBlank() && !serverIpv4.contains(':')) excluded.add("$serverIpv4/32")
+            if (iranDirect) excluded.addAll(IranBypass.cidrs(this))
+            var excludedOk = 0
+            for (c in excluded) {
+                IranBypass.parseCidr(c)?.let { (ip, prefix) ->
+                    runCatching { builder.excludeRoute(android.net.IpPrefix(java.net.InetAddress.getByName(ip), prefix)) }
+                        .onSuccess { excludedOk++ }
+                }
+            }
+            routeLog = "0.0.0.0/0 + ::/0 (excludeRoute=$excludedOk, iranDirect=$iranDirect)"
+        } else {
+            val routes = if (iranDirect) IranBypass.vpnRoutes(serverIpv4, true, this)
+            else VpnRouteMath.vpnRoutesExcluding(serverIpv4)
+            for ((cidr, prefix) in routes) builder.addRoute(cidr, prefix)
+            routeLog = "routes=${routes.size} + ::/0 (iranDirect=$iranDirect)"
+        }
         try {
             builder.addDisallowedApplication(packageName)
         } catch (_: Exception) {}
-        builder.setBlocking(false)
 
         val pfd = builder.establish() ?: throw IllegalStateException("VPN interface could not be established (permission revoked or system limit)")
         if (!currentCoroutineContext().isActive || cleaned.get()) {
@@ -126,29 +193,12 @@ class AetherVpnService : VpnService() {
         }
         tunFd = pfd
         activeSocksPort = socksPort
+        updateUnderlyingNetworks()
+        registerNetworkCallback()
 
         val workDir = File(filesDir, "xray-work").apply { mkdirs() }
         val cfg = File(workDir, "hev.yml")
-        cfg.writeText(
-            """
-            tunnel:
-              name: aether0
-              mtu: 1500
-              ipv4: 198.18.0.1
-              icmp: 'reply'
-            socks5:
-              port: $socksPort
-              address: 127.0.0.1
-              udp: 'tcp'
-              pipeline: true
-            misc:
-              task-stack-size: 86016
-              tcp-buffer-size: 65536
-              connect-timeout: 10000
-              tcp-read-write-timeout: 300000
-              log-level: warn
-            """.trimIndent()
-        )
+        cfg.writeText(HevConfig.buildYaml(socksPort, mtu))
 
         HevJniBridge.load()
         if (!HevJniBridge.TProxyStartService(cfg.absolutePath, pfd.fd)) {
@@ -157,13 +207,17 @@ class AetherVpnService : VpnService() {
         delay(700)
         if (!currentCoroutineContext().isActive || cleaned.get()) {
             runCatching { HevJniBridge.TProxyStopService() }
+            // onDestroy's cleanup() may have run before this fd was assigned, so release it here explicitly.
+            runCatching { tunFd?.close() }
+            tunFd = null
+            unregisterNetworkCallback()
             return
         }
         if (!HevJniBridge.TProxyIsRunning()) throw IllegalStateException("Tunnel thread exited during startup")
 
         _state.value = VpnUiState(connected = true, connecting = false, serverName = serverName, startedAt = System.currentTimeMillis())
         startAsForeground("Protected • $serverName")
-        recordEvent("CONNECT", serverName, true, "routes=${routes.size} socks=$socksPort")
+        recordEvent("CONNECT", serverName, true, "$routeLog socks=$socksPort dns=${HevConfig.MAP_DNS_ADDRESS}")
 
         var lastUp = 0L
         var lastDown = 0L
@@ -199,6 +253,7 @@ class AetherVpnService : VpnService() {
         runCatching { tunFd?.close() }
         tunFd = null
         activeSocksPort = 0
+        unregisterNetworkCallback()
         _state.value = VpnUiState()
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
 
@@ -280,6 +335,7 @@ class AetherVpnService : VpnService() {
         const val EXTRA_DNS1 = "dns1"
         const val EXTRA_DNS2 = "dns2"
         const val EXTRA_SOCKS_PORT = "socks_port"
+        const val EXTRA_MTU = "mtu"
 
         @Volatile var instanceAlive: Boolean = false
             private set
@@ -290,7 +346,7 @@ class AetherVpnService : VpnService() {
         /** Set by the service instance so stopService() can cancel an in-flight connect synchronously. */
         @Volatile private var activeInstance: AetherVpnService? = null
 
-        fun startService(context: Context, serverName: String, serverIpv4: String, dns1: String, dns2: String, socksPort: Int) {
+        fun startService(context: Context, serverName: String, serverIpv4: String, dns1: String, dns2: String, socksPort: Int, mtu: Int = 1500) {
             val i = Intent(context, AetherVpnService::class.java).apply {
                 action = ACTION_CONNECT
                 putExtra(EXTRA_SERVER_NAME, serverName)
@@ -298,6 +354,7 @@ class AetherVpnService : VpnService() {
                 putExtra(EXTRA_DNS1, dns1)
                 putExtra(EXTRA_DNS2, dns2)
                 putExtra(EXTRA_SOCKS_PORT, socksPort)
+                putExtra(EXTRA_MTU, mtu)
             }
             context.startForegroundService(i)
         }
@@ -310,6 +367,8 @@ class AetherVpnService : VpnService() {
          *  - tears down the VpnService instance (onDestroy → cleanup → stopSelf).
          */
         fun stopService(context: Context) {
+            // Abort any in-flight connect (engine-first start runs before the TUN exists, so it polls this epoch).
+            VpnStopSignal.bump()
             // Update UI state immediately so observers never see a stale connected=true flag.
             _state.value = VpnUiState()
             runCatching { activeInstance?.killForStop() }

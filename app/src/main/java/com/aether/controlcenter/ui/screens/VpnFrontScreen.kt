@@ -207,28 +207,6 @@ fun VpnFrontScreen(vm: VpnFrontViewModel, onNavigate: (String) -> Unit = {}) {
             }
         }
 
-        // ---- 3. Silent Proxy-only power (separate from VPN) ----
-        item {
-            DashboardCard("PROXY MODE") {
-                val proxyOn = anyEngineRunning || proxyBusy
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                    Column(Modifier.weight(1f)) {
-                        Text(if (proxyOn) "SOCKS5 ON" else "SOCKS5 OFF", fontWeight = FontWeight.Bold)
-                        Text(
-                            if (proxyOn) "127.0.0.1:${engineStates.values.firstOrNull { it.running }?.socksPort ?: selectedEngine.defaultSocksPort} • no System VPN"
-                            else "Local SOCKS5 only — does not start the VPN",
-                            style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Switch(
-                        checked = proxyOn,
-                        onCheckedChange = { vm.toggleProxyMode() },
-                        enabled = !proxyBusy,
-                        modifier = Modifier.testTag(BC.vpnFrontProxyButton.id)
-                    )
-                }
-            }
-        }
     }
 
     if (showSettings) {
@@ -450,9 +428,27 @@ private fun VpnSettingsContent(vm: VpnFrontViewModel, context: Context) {
             }
         }
 
-        // ---- Proxy mode details ----
+        // ---- Proxy mode details (secondary to the VPN; lives in settings, not on the home screen) ----
         item {
-            DashboardCard("PROXY MODE") {
+            val proxyActive by vm.proxyActive.collectAsState()
+            val proxyBusy by vm.proxyBusy.collectAsState()
+            DashboardCard("PROXY MODE (SECONDARY)") {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Column(Modifier.weight(1f)) {
+                        Text(if (proxyActive || proxyBusy) "SOCKS5 ON" else "SOCKS5 OFF", fontWeight = FontWeight.Bold)
+                        Text(
+                            if (proxyActive || proxyBusy) "127.0.0.1:${engineStates.values.firstOrNull { it.running }?.socksPort ?: selectedEngine.defaultSocksPort} • local SOCKS5 only, no System VPN"
+                            else "Local SOCKS5 only — does not start the VPN. The VPN power button on the home screen is the main mode.",
+                            style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = proxyActive || proxyBusy,
+                        onCheckedChange = { vm.toggleProxyMode() },
+                        enabled = !proxyBusy,
+                        modifier = Modifier.testTag(BC.vpnFrontProxyButton.id)
+                    )
+                }
                 Text("Local SOCKS5 on 127.0.0.1:${selectedEngine.defaultSocksPort} using the selected protocol. Independent from System VPN.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     ProxySourceMode.entries.forEach { m ->

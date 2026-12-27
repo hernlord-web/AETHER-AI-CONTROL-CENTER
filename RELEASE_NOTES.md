@@ -1,3 +1,38 @@
+# AETHER AI Control Center v1.5.0
+
+VPN reliability release: the System VPN is now a real, always-cancellable TUN tunnel behind the engine, the exit country is enforced (and verified) instead of silently ignored, and Proxy mode is demoted to a secondary option inside Connection settings.
+
+## Fixed: Power button could not turn the VPN off
+- `JellyPowerButton` was clickable only when `!busy`, so a tap during **CONNECTING…** was ignored even though the label said "tap to cancel" (an engine start can take 60–110 s). The button is now always clickable; a tap while connecting calls `stopVpnNow()`.
+- Cancelling is immediate: `startWithSystemVpn()` runs the **engine first and attaches the TUN second**, polls a stop epoch (`VpnStopSignal`) every 150 ms, and `stopService()` bumps it synchronously — an in-flight connect exits within ~200 ms instead of waiting for a 25 s timeout.
+- `stopService()` also cancels the connect job, stops hev, closes the TUN fd, stops the foreground notification and kills every managed engine.
+
+## Fixed: VPN was not a real tunnel (no key icon / no traffic)
+- TUN builder now matches the reference implementation: `198.18.0.1/24` + `fd00::1/120`, `addRoute("0.0.0.0", 0)` **and** `addRoute("::", 0)` (IPv6 no longer leaks around the VPN), MTU 1500.
+- **DNS = hev mapped DNS `198.18.0.2`**: hev answers every A query instantly with a fake IP from `100.64.0.0/10` and dials the exit engine with the **domain name**, so DNS resolution happens on the exit side (works where Iranian/ISP DNS is poisoned or blocked). Previously apps were given `1.1.1.1/1.0.0.1` over SOCKS TCP, which is unreliable.
+- `hev.yml` cleaned to the keys the bundled `hev-config.c` actually parses (`tunnel.mtu/ipv4/ipv6`, `socks5.address/port/udp`, `mapdns.*`, `misc.*`); removed unsupported `icmp:` / `pipeline:` keys.
+- Base rule "Iran": on Android 13+ Iranian CIDRs (+ loopback + server IP) are excluded with `Builder.excludeRoute()` on top of the single default route (no more hundreds of split routes that could make `establish()` fail); Android 12 and older keep the split-route fallback.
+- Underlying networks are tracked with `setUnderlyingNetworks()` + a default `NetworkCallback`, so traffic resumes after Wi-Fi ↔ mobile switches.
+- Engine is verified (real HTTPS through SOCKS) **before** the TUN is created: the phone is never parked on a dead local port.
+
+## Fixed: Exit location did not change
+- **PNIFOX Core** (Foreign-IP / MiM): arguments now include `-global-clean-exit=true`. Without it only AI/clean-exit domains left through the clean foreign-IP lane and everything else silently exited via the IR WARP fast lane, so the country never changed.
+- **Tor**: `StrictNodes 1` (was `0`, a preference only) — Tor now refuses circuits whose exit is outside `ExitNodes {CC}`.
+- **SHARD**: the pool is filtered to nodes whose remark mentions the chosen country (`DE`, `Germany`, `Frankfurt` …); batches whose verified exit country differs are rotated out; a pool with no matching node fails with a clear message instead of picking a random country.
+- **sing-box / AnyTLS**: the link remark (`#DE-1`) was discarded by the parser, so the old region filter compared against an empty tag and never matched. The remark/name is now kept for every scheme and the `urltest` pool contains only nodes of the requested country (clear error when none match).
+- **Exit verification**: after connecting, the Cloudflare trace `loc=` is compared with the requested country; a mismatch fails the start with "Exit country mismatch: requested DE but the exit IP is in NL" (engines with only approximate regions — Opera EU/AM/AS/SE, Psiphon — show a warning line instead).
+- **Opera VPN**: bootstrap DNS switched to the reference IP-literal DoH/DoT list and `-init-retries 0` for faster startup; region mapping fixed for US/CA/BR/MX… → AM, JP/SG/AU/IN… → AS.
+
+## Changed: VPN is primary, Proxy mode is secondary
+- The **PROXY MODE** card was removed from the VPN home screen. Home now only has the power button, exit status and background keep-alive.
+- Proxy-Only (local SOCKS5, no System VPN) lives at the bottom of **Connection settings → PROXY MODE (SECONDARY)** with its own switch.
+- The proxy switch state is now independent (`proxyActive`): it no longer turns "ON" just because a VPN engine is running, and it resets when the VPN or proxy stops.
+
+## Tests
+- New `V150VpnFixTests`: hev YAML (mapdns, IPv6, no unsupported keys), stop-signal epoch, exit-country normalisation/matching (codes + country names), PNIFOX args (`-global-clean-exit=true` for foreign_ip/mim, not for native_masque, `-bypass-iran` honoured), Tor `StrictNodes 1`, SHARD region filter, sing-box remark capture + pool filtering + clear no-match error.
+
+---
+
 # AETHER AI Control Center v1.4.0
 
 Major VPN + bot + Web Monitor rework: one-button VPN with a single settings sheet, per-protocol exit location that every engine honours, Aether key management (auto + manual), the "Iran" base rule, a keystore fix for the "Add bot failed: Caller-provided IV not permitted" error, and a WebAlert-style area picker.

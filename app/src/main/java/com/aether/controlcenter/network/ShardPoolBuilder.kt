@@ -22,6 +22,17 @@ object ShardPoolBuilder {
         val outboundJson: String
     )
 
+    /**
+     * Exit-location filter: keeps candidates whose remark/name mentions [cc] (ISO-2 code or a known
+     * country name, e.g. "DE", "Germany", "Frankfurt"). Used to build a SHARD pool limited to the
+     * requested country so the Xray balancer can only pick nodes there.
+     */
+    fun filterByRegion(candidates: List<ShardCandidate>, cc: String): List<ShardCandidate> {
+        val code = cc.trim().uppercase()
+        if (!code.matches(Regex("^[A-Z]{2}$"))) return candidates
+        return candidates.filter { ExitLocCheck.textMatchesCountry(it.name, code) }
+    }
+
     private fun dec(s: String): String = runCatching { URLDecoder.decode(s, "UTF-8") }.getOrDefault(s)
 
     private fun queryParams(rawQuery: String?): Map<String, String> {
